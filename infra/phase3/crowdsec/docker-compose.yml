@@ -1,0 +1,45 @@
+services:
+  crowdsec:
+    image: crowdsecurity/crowdsec:latest
+    container_name: crowdsec
+    restart: unless-stopped
+    environment:
+      - TZ=America/Sao_Paulo
+      - COLLECTIONS=crowdsecurity/nginx-proxy-manager crowdsecurity/http-cve crowdsecurity/sshd
+      - GID=1000
+    volumes:
+      - ./acquis.yaml:/etc/crowdsec/acquis.yaml:ro
+      - ./whitelists.yaml:/etc/crowdsec/parsers/s02-enrich/mywhitelists.yaml:ro
+      - ./profiles.yaml:/etc/crowdsec/profiles.yaml:ro
+      - ./notifications/http.yaml:/etc/crowdsec/notifications/http.yaml:ro
+      - crowdsec_db:/var/lib/crowdsec/data
+      - crowdsec_config:/etc/crowdsec
+      # Somente leitura nos logs do Nginx Proxy Manager e SSH da vps-prd
+      - docker_npm_data:/var/log/npm:ro
+      - /var/log/auth.log:/var/log/auth.log:ro
+    networks:
+      - crowdsec_net
+      - app_network
+
+  cloudflare-bouncer:
+    image: crowdsecurity/cloudflare-bouncer:latest
+    container_name: crowdsec-cloudflare-bouncer
+    restart: unless-stopped
+    depends_on:
+      - crowdsec
+    volumes:
+      - ./cloudflare-bouncer.yaml:/etc/crowdsec/bouncers/crowdsec-cloudflare-bouncer.yaml:ro
+    networks:
+      - crowdsec_net
+
+volumes:
+  crowdsec_db:
+  crowdsec_config:
+  docker_npm_data:
+    external: true
+
+networks:
+  crowdsec_net:
+    driver: bridge
+  app_network:
+    external: true

@@ -1,0 +1,17 @@
+name: secops/mywhitelists
+description: "Whitelist of owned infrastructure, Tailscale CGNAT, and trusted webhook partners"
+whitelist:
+  reason: "Trusted infrastructure and verified integrations"
+  ip:
+    - "127.0.0.1"
+    - "::1"
+    # Replace with your own VPS / server egress IPs (RFC 5737 examples below)
+    - "198.51.100.10"
+    - "198.51.100.20"
+    # Replace with trusted external webhook partner IPs if applicable
+    - "203.0.113.50"
+  cidr:
+    - "10.0.0.0/8"
+    - "172.16.0.0/12"
+    - "192.168.0.0/16"
+    - "100.64.0.0/10"    # Tailscale CGNAT

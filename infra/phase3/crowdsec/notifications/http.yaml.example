@@ -1,0 +1,27 @@
+type: http
+name: http_n8n_soar
+log_level: info
+
+format: |
+  {{- range . -}}
+  {
+    "source": "crowdsec",
+    "rule": {{.Scenario | toJson}},
+    "severity": "HIGH",
+    "entity": {{.Source.IP | toJson}},
+    "ip_for_intel": {{.Source.IP | toJson}},
+    "summary": {{.Message | toJson}},
+    "details": {
+      "ip": {{.Source.IP | toJson}},
+      "asn": {{.Source.AsNumber | toJson}},
+      "country": {{.Source.Cn | toJson}},
+      "events": {{.EventsCount}}
+    }
+  }
+  {{- end -}}
+
+url: http://n8n_container:5678/webhook/secops-alert
+method: POST
+headers:
+  Content-Type: application/json
+  X-SecOps-Secret: "<SECOPS_WEBHOOK_SECRET>"

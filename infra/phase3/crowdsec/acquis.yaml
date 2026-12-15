@@ -1,0 +1,12 @@
+# Nginx Proxy Manager access & error logs (mounted read-only from volume docker_npm_data)
+filenames:
+  - /var/log/npm/logs/proxy-host-*_access.log
+  - /var/log/npm/logs/proxy-host-*_error.log
+labels:
+  type: nginx-proxy-manager
+---
+# SSH auth logs on vps-prd
+filenames:
+  - /var/log/auth.log
+labels:
+  type: syslog

@@ -1,0 +1,142 @@
+{
+  "name": "SecOps AI-Assisted Mini-SOAR (LLM Triage + Telegram + Cloudflare)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "secops-alert",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "webhook-secops",
+      "name": "Webhook SecOps Alert",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "check-secret",
+              "leftValue": "={{ $json.headers['x-secops-secret'] }}",
+              "rightValue": "={{ $env.SECOPS_WEBHOOK_SECRET }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "validate-secret",
+      "name": "Validate Webhook Secret",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [440, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LLM_API_URL || 'https://api.openai.com/v1/chat/completions' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.LLM_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"{{ $env.LLM_MODEL || 'gpt-4o-mini' }}\",\n  \"temperature\": 0.1,\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"Você é um analista SecOps sênior. Analise o alerta JSON e responda em no máximo 3 linhas objetivas em português: (1) Hipótese principal, (2) Risco real (Alto/Médio/Baixo), (3) Ação recomendada (Monitorar / Managed Challenge / Revogar sessão).\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": {{ JSON.stringify(JSON.stringify($json.body)) }}\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "llm-triage",
+      "name": "AI Incident Triage (Optional LLM)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 220],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const webhookData = $('Validate Webhook Secret').first().json.body || {};\nconst llmResp = $input.first().json || {};\nconst aiSummary = llmResp.choices?.[0]?.message?.content || 'Triagem IA indisponível (modo padrão).';\nconst targetIp = String(webhookData.ip_for_intel || '').trim();\nconst protectedList = String($env.SECOPS_PROTECTED_IPS || '').split(',').map(s => s.trim()).filter(Boolean);\nconst isPrivateOrProtected = !targetIp || protectedList.includes(targetIp) || /^(127\\.|10\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[0-1])\\.|100\\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\\.|::1$)/.test(targetIp);\nconst badge = webhookData.severity === 'HIGH' ? '🚨' : '⚠️';\nconst details = webhookData.details || {};\nconst lines = [\n  `${badge} <b>[AI-SOAR] SecOps Alert [${webhookData.severity || 'INFO'}]</b>`,\n  `<b>Regra:</b> <code>${webhookData.rule || 'unknown'}</code>`,\n  `<b>Resumo:</b> ${webhookData.summary || ''}`,\n  ''\n];\nfor (const [k, v] of Object.entries(details)) {\n  lines.push(`• <b>${k}:</b> <code>${JSON.stringify(v)}</code>`);\n}\nlines.push('', `🤖 <b>Triagem IA:</b>\\n${aiSummary}`);\nif (isPrivateOrProtected && targetIp) {\n  lines.push('🛡️ <i>Guard-rail: IP protegido/privado — bloqueio automático suprimido.</i>');\n}\nreturn [{ json: { ...webhookData, ai_summary: aiSummary, is_safe_to_challenge: !isPrivateOrProtected, telegram_html: lines.join('\\n') } }];"
+      },
+      "id": "format-ai-alert",
+      "name": "Format AI-Enriched Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [940, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.SECOPS_TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"chat_id\": \"{{ $env.SECOPS_TELEGRAM_CHAT_ID }}\",\n  \"text\": {{ JSON.stringify($json.telegram_html) }},\n  \"parse_mode\": \"HTML\"\n}",
+        "options": {}
+      },
+      "id": "notify-telegram",
+      "name": "Send Telegram Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1180, 160]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.cloudflare.com/client/v4/accounts/{{ $env.CLOUDFLARE_ACCOUNT_ID }}/firewall/access_rules/rules",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.CF_ACCESS_RULES_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"mode\": \"managed_challenge\",\n  \"configuration\": {\n    \"target\": \"ip\",\n    \"value\": \"{{ $json.ip_for_intel }}\"\n  },\n  \"notes\": \"SecOps AI-SOAR ({{ $json.rule }}) - {{ $now.toISO() }}\"\n}",
+        "options": {}
+      },
+      "id": "cf-ip-challenge",
+      "name": "Cloudflare IP Access Rule (Managed Challenge)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1180, 340],
+      "disabled": true
+    }
+  ],
+  "connections": {
+    "Webhook SecOps Alert": {
+      "main": [[{"node": "Validate Webhook Secret", "type": "main", "index": 0}]]
+    },
+    "Validate Webhook Secret": {
+      "main": [[{"node": "AI Incident Triage (Optional LLM)", "type": "main", "index": 0}], []]
+    },
+    "AI Incident Triage (Optional LLM)": {
+      "main": [[{"node": "Format AI-Enriched Alert", "type": "main", "index": 0}]]
+    },
+    "Format AI-Enriched Alert": {
+      "main": [[
+        {"node": "Send Telegram Alert", "type": "main", "index": 0},
+        {"node": "Cloudflare IP Access Rule (Managed Challenge)", "type": "main", "index": 0}
+      ]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

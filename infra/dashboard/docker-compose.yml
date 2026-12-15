@@ -1,0 +1,45 @@
+services:
+  secops-dashboard:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    container_name: secops-dashboard
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SECOPS_PROD_MODE: "true"
+      STREAMLIT_SERVER_ENABLE_XSRF_PROTECTION: "true"
+      STREAMLIT_SERVER_ENABLE_CORS: "false"
+    ports:
+      # Option A (Tailscale): set DASHBOARD_BIND_IP to your server's Tailscale IP (e.g. 100.x.y.z)
+      # Option B only (Cloudflare Tunnel): keep default 127.0.0.1 so port 8501 is never exposed publicly
+      - "${DASHBOARD_BIND_IP:-127.0.0.1}:8501:8501"
+    mem_limit: 1536m
+    networks:
+      - secops_dash_net
+      # Uncomment below to join your existing MinIO Docker network directly (lowest latency):
+      # - minio_network
+
+  # Option B: Cloudflare Tunnel + Cloudflare Access (Zero Trust)
+  # Start BOTH Option A + Option B with: docker compose --profile tunnel up -d --build
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: secops-dashboard-tunnel
+    restart: unless-stopped
+    profiles:
+      - tunnel
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      secops-dashboard:
+        condition: service_healthy
+    mem_limit: 128m
+    networks:
+      - secops_dash_net
+
+networks:
+  secops_dash_net:
+    driver: bridge
+  # minio_network:
+  #   external: true
+  #   name: <your-minio-docker-network>

@@ -1,0 +1,26 @@
+# Copy to `cloudflare-bouncer.yaml` on your server and fill in secrets (NEVER commit the real file)
+crowdsec_lapi_url: http://crowdsec:8080/
+crowdsec_lapi_key: "<GENERATE_WITH: docker exec crowdsec cscli bouncers add cloudflare-bouncer>"
+crowdsec_update_frequency: 10s
+
+# Safe Phase 3 rollout: start with local detections only before enabling global CAPI blocklists
+only_include_decisions_from:
+  - crowdsec
+  - cscli
+
+cloudflare_config:
+  accounts:
+    - id: "<CLOUDFLARE_ACCOUNT_ID>"
+      token: "<CLOUDFLARE_API_TOKEN_BOUNCER>"
+      ip_list_prefix: "crowdsec"
+      default_action: managed_challenge
+      total_ip_list_capacity: 1000
+      zones:
+        - zone_id: "<CLOUDFLARE_ZONE_ID_1>"
+          actions:
+            - managed_challenge
+  update_frequency: 15s
+
+daemon: false
+log_mode: stdout
+log_level: info
