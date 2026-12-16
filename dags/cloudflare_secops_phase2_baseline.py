@@ -26,7 +26,7 @@ LOOKBACK_DAYS = 30
 @dag(
     dag_id="cloudflare_secops_phase2_baseline",
     description="Fase 2A: Constrói baseline comportamental de 30 dias por user_id no MinIO Gold",
-    schedule="30 1 * * *",  # Diariamente às 01:30 UTC (logo após a Fase 1 às 01:00 UTC)
+    schedule="15 2 * * *",  # Diariamente às 02:15 UTC (com folga após a Fase 1 das 01:00 UTC)
     start_date=datetime(2026, 12, 13, tzinfo=timezone.utc),
     catchup=False,
     max_active_runs=1,
