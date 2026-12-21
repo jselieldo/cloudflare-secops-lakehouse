@@ -16,12 +16,12 @@ Formato: NDJSON compactado em Gzip (`.log.gz`), particionado por data UTC (`YYYY
 
 ## 2. Camada Bronze — Loki (`nest-api-crm`)
 
-Extraído do Loki (`{job="nestjs",service="crm-backend"}`) em Parquet particionado por data (`dt=YYYYMMDD`):
+Extraído do Loki (`{job="nestjs-app",service="crm-backend"}`, configurável via `LOKI_CRM_QUERY`) em Parquet particionado por data (`dt=YYYYMMDD`):
 
 | Coluna | Origem no log NestJS | Descrição |
 | :--- | :--- | :--- |
 | `ts_utc` | Timestamp do stream Loki | Horário UTC do evento |
-| `ray_id` | Campo `cf` (sem o sufixo `-GRU`) | Normalizado para casar com `RayID` do Logpush (16 chars hex) |
+| `ray_id` | `cfRay` / `correlationId` / `requestId`, ou regex `cf:` na linha; sufixo `-COLO` removido | Normalizado para casar com `RayID` do Logpush (hex minúsculo) |
 | `user_id` | JSON `userId` | Identificador do usuário autenticado |
 | `account_id` | JSON `accountId` | Tenant / conta do CRM |
 | `route` | JSON `route` | Rota NestJS atendida |
@@ -34,8 +34,8 @@ Extraído do Loki (`{job="nestjs",service="crm-backend"}`) em Parquet particiona
 ## 3. Camada Threat Intel (`secops-threat-intel`)
 
 Feeds abertos consolidados em Parquet:
-- `iocs_ip.parquet`: `ip`, `source` (`feodo_tracker`, `threatfox`), `category`, `first_seen`, `ingested_at_utc`.
-- `iocs_cidr.parquet`: `cidr`, `ip_start_int`, `ip_end_int`, `source` (`firehol_level1`, `firehol_level2`), `ingested_at_utc`.
+- `latest/iocs_ip.parquet` e `dt=YYYYMMDD/iocs_ip.parquet`: `ip`, `ip_version`, `ip_int` (IPv4), `source` (`feodo_tracker`), `category`, `ingested_at_utc`. Cada objeto tem sidecar `.sha256`.
+- `latest/iocs_cidr.parquet` e `dt=YYYYMMDD/iocs_cidr.parquet`: `cidr`, `ip_version`, `ip_start_int`/`ip_end_int` (preenchidos só em IPv4), `source` (`firehol_level1`, `firehol_level2`), `ingested_at_utc`. Lookup de produção usa `CIDRIndex` sobre `cidr`, inclusive IPv6.
 
 ---
 
@@ -51,4 +51,7 @@ Tabela unificada em Parquet resultante de:
 Visões agregadas diárias em Parquet:
 - `user_ip_daily`: por `user_id`, lista de `ClientIP`, `ClientASN`, `ClientCity`, `ClientDeviceType`, total de requests e contagem de IPs/cidades distintos (base para detectar compartilhamento/sequestro de conta).
 - `suspicious_allowed_ips`: IPs que **não** foram bloqueados (`SecurityAction == ""`), mas deram match em Threat Intel, ou apresentaram sequência `401 → 200`, ou volume anômalo em endpoints `/api/`.
-- `api_health_hourly`: volume, taxa de erro (`4xx`/`5xx`) e latência p50/p95 por host e rota.
+- `user_baseline/latest.parquet`: baseline de 30 dias por `user_id`.
+- `alerts/dt=YYYYMMDD/`: alertas persistidos pelo detector de 15 min.
+- `quality_reports/dt=YYYYMMDD.json`: relatório de Data Quality da Fase 1.
+- Saúde da API (volume, 4xx/5xx, p50/p95) é calculada no dashboard sobre Silver; não há tabela Gold `api_health_hourly`.

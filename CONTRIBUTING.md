@@ -11,7 +11,7 @@ Contribuições são muito bem-vindas! Este projeto nasceu para ajudar engenheir
    ```
 3. Rode os testes, o linter e o smoke test do modo Demo antes de abrir o PR:
    ```bash
-   ruff check src tests scripts app
+   ruff check src tests scripts app dags
    pytest -v
    python scripts/run_demo.py
    ```

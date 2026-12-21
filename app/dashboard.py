@@ -24,17 +24,36 @@ import duckdb
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-import requests
 import streamlit as st
 
 ROOT = Path(__file__).resolve().parents[1]
+APP_DIR = Path(__file__).resolve().parent
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
 
+from insights import (  # noqa: E402
+    api_headline,
+    build_overview_insights,
+    fmt_int,
+    fmt_pct,
+    geo_headline,
+    identity_headline,
+    overview_headline,
+)
 from secops_lakehouse.copilot.agent import SOCCopilot  # noqa: E402
 from secops_lakehouse.copilot.llm_client import PROVIDER_DEFAULTS, LLMConfig  # noqa: E402
 from secops_lakehouse.detection.rules import evaluate_window  # noqa: E402
-from secops_lakehouse.detection.webhook_auth import sign_webhook_payload  # noqa: E402
+from secops_lakehouse.detection.uri_redaction import redact_alert_payload  # noqa: E402
+from secops_lakehouse.detection.webhook_auth import post_signed_webhook  # noqa: E402
+from secops_lakehouse.ops.cases import (  # noqa: E402
+    HITL_AUDIT_KEY,
+    OPEN_CASES_KEY,
+    PHASE3_OBSERVATION_KEY,
+    apply_case_decision,
+)
+from secops_lakehouse.ops.pipeline_health import heartbeat_age_minutes, is_heartbeat_stale  # noqa: E402
 from secops_lakehouse.quality.checks import REQUIRED_LOGPUSH_FIELDS  # noqa: E402
 from secops_lakehouse.storage.lakehouse_reader import (  # noqa: E402
     S3LakehouseConfig,
@@ -42,13 +61,24 @@ from secops_lakehouse.storage.lakehouse_reader import (  # noqa: E402
     configure_duckdb_s3,
     list_recent_partition_uris,
     load_s3_alerts,
+    load_s3_json,
     load_s3_quality_report,
+    _make_boto_client,
 )
+from ui_components import (  # noqa: E402
+    empty_state,
+    render_chart,
+    render_checks,
+    render_health,
+    render_insights,
+    render_kpis,
+    story_title,
+    style_alerts,
+)
+from ui_theme import COLORS, apply_chart_layout, inject_theme  # noqa: E402
 
 st.set_page_config(page_title="Cloudflare SecOps Lakehouse", page_icon="🛡️", layout="wide")
-
-st.title("🛡️ Cloudflare SecOps Lakehouse — Security & FinOps")
-st.caption("Zero-Cost SecOps Architecture: Cloudflare Logpush + R2 + MinIO + DuckDB + Loki + CrowdSec + n8n AI-SOAR")
+inject_theme()
 
 PROD_MODE = os.getenv("SECOPS_PROD_MODE", "false").strip().lower() in {"1", "true", "yes"}
 S3_CFG = S3LakehouseConfig.from_env()
@@ -107,6 +137,17 @@ def _compute_dq_duckdb(con: duckdb.DuckDBPyConnection, source_sql: str) -> dict[
                     "metric": non_eyeball,
                 }
             )
+        if "user_id" in cols:
+            matched = int(con.execute(f"SELECT COUNT(*) FROM {source_sql} WHERE user_id IS NOT NULL").fetchone()[0])
+            join_rate = matched / row_count
+            checks.append(
+                {
+                    "name": "loki_user_join_rate",
+                    "passed": join_rate > 0.0,
+                    "message": f"Taxa de correlação com user_id (Loki): {join_rate * 100:.2f}%",
+                    "metric": round(join_rate, 4),
+                }
+            )
 
     return {
         "checked_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -116,9 +157,16 @@ def _compute_dq_duckdb(con: duckdb.DuckDBPyConnection, source_sql: str) -> dict[
 
 
 def _compute_kpis_duckdb(con: duckdb.DuckDBPyConnection, source_sql: str) -> dict[str, int]:
-    """Compute top-strip KPIs directly in DuckDB (O(1) RAM)."""
+    """Compute top-strip KPIs directly in DuckDB (O(1) RAM).
+
+    Uses the exact same WAF criterion as Phase-2 detection rules:
+    - Allowed ('Passaram pelo WAF'): `COALESCE(SecurityAction, '') = ''`
+    - Mitigated/Blocked by WAF: `COALESCE(SecurityAction, '') <> ''` (block, managed_challenge, challenge, etc.)
+    """
     cols = {row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {source_sql}").fetchall()}
-    sec_expr = "SUM(CASE WHEN COALESCE(SecurityAction, '') = 'block' THEN 1 ELSE 0 END)" if "SecurityAction" in cols else "0"
+    sec_expr = (
+        "SUM(CASE WHEN COALESCE(SecurityAction, '') <> '' THEN 1 ELSE 0 END)" if "SecurityAction" in cols else "0"
+    )
     uid_expr = "SUM(CASE WHEN user_id IS NOT NULL THEN 1 ELSE 0 END)" if "user_id" in cols else "0"
     ti_expr = "SUM(CASE WHEN COALESCE(is_threat_intel_match, false) = true THEN 1 ELSE 0 END)" if "is_threat_intel_match" in cols else "0"
 
@@ -157,8 +205,6 @@ def _prepare_s3_cache(
         region=region,
     )
     silver_uris = list_recent_partition_uris(cfg, cfg.bucket_silver, "http_enriched/", ".parquet", lookback_days)
-    if not silver_uris:
-        silver_uris = list_recent_partition_uris(cfg, cfg.bucket_silver, "http_events/", ".parquet", lookback_days)
     if not silver_uris:
         return None, pd.DataFrame(), [], {}
 
@@ -199,6 +245,7 @@ def _prepare_s3_cache(
     if not dq:
         dq = _compute_dq_duckdb(con, local_src)
 
+    alerts = redact_alert_payload(alerts)
     con.close()
     return local_silver.as_posix(), df_users, alerts, dq
 
@@ -217,7 +264,7 @@ def _prepare_local_bundle(data_dir_str: str) -> tuple[str, pd.DataFrame, list[di
     except Exception:
         df_users = pd.DataFrame()
 
-    alerts = json.loads(alerts_path.read_text(encoding="utf-8")) if alerts_path.exists() else []
+    alerts = redact_alert_payload(json.loads(alerts_path.read_text(encoding="utf-8")) if alerts_path.exists() else [])
     dq = json.loads(dq_path.read_text(encoding="utf-8")) if dq_path.exists() else {}
     if not dq:
         dq = _compute_dq_duckdb(con, build_parquet_source_sql(silver_glob))
@@ -225,10 +272,147 @@ def _prepare_local_bundle(data_dir_str: str) -> tuple[str, pd.DataFrame, list[di
     return silver_glob, df_users, alerts, dq
 
 
+def _safe_cols(con: duckdb.DuckDBPyConnection, source_sql: str) -> set[str]:
+    return {row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {source_sql}").fetchall()}
+
+
+def _join_rate_from_dq(dq: dict[str, Any], matched_users: int, total_events: int) -> float | None:
+    for check in dq.get("checks") or []:
+        if check.get("name") == "loki_user_join_rate" and check.get("metric") is not None:
+            return float(check["metric"])
+    if dq.get("loki_join_rate") is not None:
+        return float(dq["loki_join_rate"])
+    if total_events:
+        return matched_users / total_events
+    return None
+
+
+def _missing_hours(hourly: pd.DataFrame) -> int:
+    if hourly.empty or "hour_utc" not in hourly.columns:
+        return 0
+    hours = pd.to_datetime(hourly["hour_utc"], utc=True, errors="coerce").dropna().dt.floor("h").drop_duplicates().sort_values()
+    if hours.empty:
+        return 0
+    expected = pd.date_range(hours.min(), hours.max(), freq="h", tz="UTC")
+    return max(int(len(expected) - hours.nunique()), 0)
+
+
+def _compute_story_facts(
+    con: duckdb.DuckDBPyConnection,
+    source_sql: str,
+    kpis: dict[str, int],
+    alerts: list[dict[str, Any]],
+    dq: dict[str, Any],
+    df_users: pd.DataFrame,
+    hourly: pd.DataFrame,
+) -> dict[str, Any]:
+    cols = _safe_cols(con, source_sql)
+    facts: dict[str, Any] = {
+        **kpis,
+        "alert_count": len(alerts),
+        "high_alerts": sum(1 for a in alerts if str(a.get("severity", "")).upper() == "HIGH"),
+        "join_rate": _join_rate_from_dq(dq, kpis["matched_users"], kpis["total_events"]),
+        "missing_hours": _missing_hours(hourly),
+        "user_rows": int(len(df_users)),
+    }
+    if alerts:
+        rules = pd.Series([str(a.get("rule") or "") for a in alerts])
+        counts = rules.value_counts()
+        if not counts.empty and (len(counts) == 1 or int(counts.iloc[0]) > int(counts.iloc[1])):
+            facts["top_rule"] = str(counts.index[0])
+
+    ti_allowed = None
+    if "is_threat_intel_match" in cols:
+        ti_allowed = int(
+            con.execute(
+                f"""
+                SELECT COALESCE(SUM(CASE WHEN COALESCE(is_threat_intel_match, false) = true
+                    AND COALESCE(SecurityAction, '') = '' THEN 1 ELSE 0 END), 0)
+                FROM {source_sql}
+                """
+            ).fetchone()[0]
+        )
+    facts["ti_allowed"] = ti_allowed
+
+    errors_5xx = 0
+    errors_4xx = 0
+    if "EdgeResponseStatus" in cols:
+        errors_5xx, errors_4xx = con.execute(
+            f"""
+            SELECT
+              COALESCE(SUM(CASE WHEN EdgeResponseStatus >= 500 THEN 1 ELSE 0 END), 0),
+              COALESCE(SUM(CASE WHEN EdgeResponseStatus >= 400 AND EdgeResponseStatus < 500 THEN 1 ELSE 0 END), 0)
+            FROM {source_sql}
+            WHERE COALESCE(SecurityAction, '') = ''
+            """
+        ).fetchone()
+    facts["errors_5xx"] = int(errors_5xx or 0)
+    facts["errors_4xx"] = int(errors_4xx or 0)
+
+    if "ClientRegionCode" in cols:
+        facts["empty_region"] = int(
+            con.execute(
+                f"""
+                SELECT COUNT(*) FROM {source_sql}
+                WHERE ClientRegionCode IS NULL OR TRIM(CAST(ClientRegionCode AS VARCHAR)) = ''
+                """
+            ).fetchone()[0]
+        )
+    else:
+        facts["empty_region"] = 0
+
+    if not hourly.empty:
+        totals = hourly.groupby("hour_utc", as_index=False)["reqs"].sum().sort_values("reqs", ascending=False)
+        if not totals.empty:
+            peak = totals.iloc[0]
+            facts["peak_hour"] = pd.to_datetime(peak["hour_utc"], utc=True).strftime("%d/%m %H:%M UTC")
+            facts["peak_reqs"] = int(peak["reqs"])
+
+    if "ClientCountry" in cols:
+        geo = con.execute(
+            f"""
+            SELECT UPPER(COALESCE(ClientCountry, 'N/A')) AS country,
+                   COUNT(*) AS reqs,
+                   SUM(CASE WHEN COALESCE(SecurityAction, '') <> '' THEN 1 ELSE 0 END) AS blocked
+            FROM {source_sql}
+            GROUP BY 1
+            ORDER BY reqs DESC
+            """
+        ).df()
+        if not geo.empty and kpis["total_events"]:
+            facts["top_country"] = str(geo.iloc[0]["country"])
+            facts["top_country_share"] = float(geo.iloc[0]["reqs"]) / kpis["total_events"]
+            blocked_geo = geo.sort_values("blocked", ascending=False)
+            if float(blocked_geo.iloc[0]["blocked"] or 0) > 0:
+                facts["top_blocked_country"] = str(blocked_geo.iloc[0]["country"])
+                facts["top_blocked_country_n"] = int(blocked_geo.iloc[0]["blocked"])
+
+    if not df_users.empty and "distinct_regions" in df_users.columns:
+        facts["multi_region_users"] = int((pd.to_numeric(df_users["distinct_regions"], errors="coerce").fillna(0) > 1).sum())
+    else:
+        facts["multi_region_users"] = 0
+
+    if "EdgeStartTimestamp" in cols:
+        tmin, tmax = con.execute(
+            f"SELECT MIN(EdgeStartTimestamp), MAX(EdgeStartTimestamp) FROM {source_sql} WHERE EdgeStartTimestamp IS NOT NULL"
+        ).fetchone()
+        facts["time_min"] = str(tmin) if tmin is not None else None
+        facts["time_max"] = str(tmax) if tmax is not None else None
+    return facts
+
+
+def _window_label(facts: dict[str, Any], selected_label: str) -> str:
+    start = facts.get("time_min")
+    end = facts.get("time_max")
+    if start and end:
+        return f"{selected_label} · {start} → {end} UTC · {fmt_int(facts.get('total_events'))} eventos"
+    return f"{selected_label} · {fmt_int(facts.get('total_events'))} eventos"
+
+
 # Build available sources (S3 Live first when configured)
 sources: dict[str, str] = {}
 if S3_CFG is not None:
-    sources["🟢 MinIO Produção (S3 Live)"] = "s3"
+    sources["MinIO Produção (S3 Live)"] = "s3"
 if (Path("real_data/silver")).exists():
     sources["Dados Reais Locais (./real_data)"] = "real_data"
 if (Path("demo_data/silver")).exists():
@@ -242,30 +426,32 @@ if not sources:
     st.stop()
 
 with st.sidebar:
-    st.header("⚙️ Fonte de Dados")
-    selected_label = st.radio("Selecione o dataset:", list(sources.keys()))
+    st.markdown("**SecOps Lakehouse**")
+    st.caption("Fonte, janela e atualização")
+    selected_label = st.radio("Dataset", list(sources.keys()))
     selected_mode = sources[selected_label]
 
     lookback_days = 3
     if selected_mode == "s3":
         lookback_days = st.selectbox(
-            "Janela de partições (dt=YYYYMMDD):",
+            "Janela de partições",
             options=[1, 3, 7, 14, 30],
             index=1,
             format_func=lambda d: "Últimas 24h (1 dia)" if d == 1 else f"Últimos {d} dias",
         )
         st.caption(f"Endpoint: `{S3_CFG.endpoint_host}` · Buckets: `{S3_CFG.bucket_silver}` / `{S3_CFG.bucket_gold}`")
 
-    if st.button("🔄 Atualizar dados agora", use_container_width=True):
+    if st.button("Atualizar dados agora", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
 
     st.divider()
-    st.markdown("**Arquitetura:** Medallion (Bronze/Silver/Gold)")
-    st.markdown("**CIDR Engine:** Dual-Stack `bisect` O(log M)")
-    st.markdown("**Custo Cloudflare:** `US$ 0,00 / mês`")
+    with st.expander("Arquitetura"):
+        st.markdown("Medallion (Bronze/Silver/Gold)")
+        st.markdown("CIDR Engine: Dual-Stack `bisect` O(log M)")
+        st.markdown("Custo Cloudflare: `US$ 0,00 / mês`")
     if PROD_MODE:
-        st.success("🔒 Modo Produção Ativo")
+        st.success("Modo Produção Ativo")
 
 try:
     if selected_mode == "s3" and S3_CFG is not None:
@@ -300,69 +486,222 @@ blocked = kpis["blocked"]
 matched_users = kpis["matched_users"]
 ti_hits = kpis["ti_hits"]
 
-c1, c2, c3, c4, c5, c6 = st.columns(6)
-c1.metric("Total Eventos (eyeball)", f"{total_events:,}")
-c2.metric("Passaram pelo WAF", f"{allowed:,}", f"{(allowed / total_events * 100):.1f}%" if total_events else "0%")
-c3.metric("Bloqueados pelo WAF", f"{blocked:,}", f"{(blocked / total_events * 100):.1f}%" if total_events else "0%")
-c4.metric("Matches RayID ↔ userId", f"{matched_users:,}")
-c5.metric("Threat Intel Hits", f"{ti_hits:,}")
-c6.metric("Alertas Alta Confiança", len(alerts))
+hourly = con.execute(
+    f"""
+    SELECT
+        date_trunc('hour', CAST(EdgeStartTimestamp AS TIMESTAMP)) AS hour_utc,
+        CASE WHEN COALESCE(SecurityAction, '') = '' THEN 'Permitido' ELSE 'Bloqueado (WAF)' END AS categoria,
+        COUNT(*) AS reqs
+    FROM {SILVER_SRC}
+    WHERE EdgeStartTimestamp IS NOT NULL
+    GROUP BY 1, 2
+    ORDER BY 1
+    """
+).df()
+facts = _compute_story_facts(con, SILVER_SRC, kpis, alerts, dq, df_users, hourly)
+
+now_utc = datetime.now(timezone.utc)
+detector_hb: dict[str, Any] = {}
+phase1_hb: dict[str, Any] = {}
+open_cases: list[dict[str, Any]] = []
+phase3_obs: dict[str, Any] = {}
+if selected_mode == "s3" and S3_CFG is not None:
+    detector_raw = load_s3_json(S3_CFG, "_state/detector_heartbeat.json")
+    phase1_raw = load_s3_json(S3_CFG, "_state/phase1_heartbeat.json")
+    cases_raw = load_s3_json(S3_CFG, OPEN_CASES_KEY)
+    phase3_raw = load_s3_json(S3_CFG, PHASE3_OBSERVATION_KEY)
+    detector_hb = detector_raw if isinstance(detector_raw, dict) else {}
+    phase1_hb = phase1_raw if isinstance(phase1_raw, dict) else {}
+    if isinstance(cases_raw, dict):
+        open_cases = list(cases_raw.get("cases") or [])
+    elif isinstance(cases_raw, list):
+        open_cases = cases_raw
+    phase3_obs = phase3_raw if isinstance(phase3_raw, dict) else {}
+else:
+    local_root = Path(selected_mode)
+    cases_file = local_root / "gold/cases.json"
+    phase3_file = local_root / "gold/phase3_observation.json"
+    if cases_file.exists():
+        parsed_cases = json.loads(cases_file.read_text(encoding="utf-8"))
+        open_cases = list(parsed_cases.get("cases") or parsed_cases) if isinstance(parsed_cases, dict) else list(parsed_cases)
+    if phase3_file.exists():
+        phase3_obs = json.loads(phase3_file.read_text(encoding="utf-8"))
+
+st.markdown("<div class='hero-kicker'>Security operations</div>", unsafe_allow_html=True)
+st.title(overview_headline(facts))
+st.markdown(f"<p class='hero-sub'>{_window_label(facts, selected_label)}</p>", unsafe_allow_html=True)
+
+allowed_share = (allowed / total_events * 100) if total_events else 0.0
+blocked_share = (blocked / total_events * 100) if total_events else 0.0
+join_share = (matched_users / total_events * 100) if total_events else 0.0
+ti_allowed = facts.get("ti_allowed")
+render_kpis(
+    [
+        {"label": "Eventos eyeball", "value": fmt_int(total_events), "sub": "Volume da janela"},
+        {"label": "Passaram pelo WAF", "value": fmt_int(allowed), "sub": f"{fmt_pct(allowed_share)} do total"},
+        {
+            "label": "Mitigados pelo WAF",
+            "value": fmt_int(blocked),
+            "sub": f"{fmt_pct(blocked_share)} do total",
+            "tone": "warn" if blocked else "",
+        },
+        {"label": "Correlação Loki", "value": fmt_int(matched_users), "sub": f"{fmt_pct(join_share)} dos eventos"},
+        {
+            "label": "Threat Intel",
+            "value": fmt_int(ti_hits),
+            "sub": (
+                f"{fmt_int(int(ti_allowed))} passou pelo WAF"
+                if ti_allowed == 1
+                else f"{fmt_int(int(ti_allowed))} passaram pelo WAF"
+                if ti_allowed is not None
+                else "Hits na janela"
+            ),
+            "tone": "alert" if ti_allowed else "",
+        },
+        {
+            "label": "Alertas",
+            "value": fmt_int(len(alerts)),
+            "sub": f"{fmt_int(facts['high_alerts'])} HIGH",
+            "tone": "alert" if facts["high_alerts"] else "",
+        },
+    ]
+)
+
+render_insights(build_overview_insights(facts))
+
+det_age = heartbeat_age_minutes(detector_hb, now_utc) if detector_hb else None
+join_metric = facts.get("join_rate")
+render_health(
+    [
+        {
+            "label": "Detector",
+            "value": str(detector_hb.get("status") or ("sem heartbeat" if selected_mode == "s3" else "modo local")),
+            "sub": f"{det_age:.0f} min" if det_age is not None else "heartbeat indisponível neste modo",
+        },
+        {
+            "label": "Fase 1 / DQ",
+            "value": str(phase1_hb.get("status") or ("PASS" if dq.get("passed") else "FAIL" if dq else "n/d")),
+            "sub": "qualidade da última carga",
+        },
+        {
+            "label": "Join Loki",
+            "value": fmt_pct(float(join_metric) * 100) if join_metric is not None else "n/d",
+            "sub": "eventos com user_id",
+        },
+        {
+            "label": "Fila R2 pendente",
+            "value": fmt_int(int(detector_hb.get("pending_r2_keys") or 0)),
+            "sub": "objetos ainda não sincronizados" if detector_hb else "somente no modo S3",
+        },
+    ]
+)
+if detector_hb and is_heartbeat_stale(detector_hb, now_utc):
+    st.error("Heartbeat do detector atrasado (> 30 min).")
+if detector_hb.get("degraded"):
+    st.warning("Detector degradado: " + ", ".join(detector_hb.get("degraded_reasons") or []))
+if detector_hb.get("logpush_silent"):
+    st.error("Logpush silencioso: a hora costuma ter arquivos e nenhum lote recente chegou.")
+if phase1_hb.get("loki_truncated"):
+    st.error("Fase 1: Loki truncado na última extração.")
+if phase1_hb and not phase1_hb.get("dq_passed", True):
+    st.error("Fase 1: Data Quality falhou — " + ", ".join(phase1_hb.get("failed_checks") or []))
 
 tab1, tab2, tab3, tab4, tab5 = st.tabs(
     [
-        "🚨 Visão SecOps & Alertas",
-        "👤 Account Takeover & Geo",
-        "📈 Saúde da API & Latência",
-        "💰 FinOps Free Tier",
-        "🤖 SOC Copilot (Multi-LLM)",
+        "O que exige atenção",
+        "Identidade e origem",
+        "Saúde da API",
+        "FinOps",
+        "Investigar",
     ]
 )
 
 with tab1:
-    col_l, col_r = st.columns([3, 2])
+    story_title(
+        "Como o volume evoluiu e onde a defesa reteve tráfego",
+        "Leia a série temporal primeiro; em seguida, separe o que passou pelo WAF do que virou alerta.",
+    )
+    col_l, col_r = st.columns([1.35, 1])
 
     with col_l:
-        st.subheader("Timeline Horária — Tráfego Permitido vs. Bloqueado")
-        hourly = con.execute(
-            f"""
-            SELECT
-                date_trunc('hour', CAST(EdgeStartTimestamp AS TIMESTAMP)) AS hour_utc,
-                CASE WHEN COALESCE(SecurityAction, '') = 'block' THEN 'Bloqueado (WAF)' ELSE 'Permitido' END AS categoria,
-                COUNT(*) AS reqs
-            FROM {SILVER_SRC}
-            WHERE EdgeStartTimestamp IS NOT NULL
-            GROUP BY 1, 2
-            ORDER BY 1
-            """
-        ).df()
-        if not hourly.empty:
-            fig_time = px.area(
-                hourly,
-                x="hour_utc",
-                y="reqs",
-                color="categoria",
-                color_discrete_map={"Permitido": "#00C49F", "Bloqueado (WAF)": "#FF4B4B"},
-                labels={"hour_utc": "Hora (UTC)", "reqs": "Requisições", "categoria": "Ação"},
+        if facts.get("missing_hours"):
+            missing = int(facts["missing_hours"])
+            story_title(
+                f"A série tem {fmt_int(missing)} {'hora' if missing == 1 else 'horas'} sem eventos",
+                "A linha cai a zero nesses intervalos. Confirme se houve lacuna de coleta antes de tratar como queda de tráfego.",
             )
-            fig_time.update_layout(height=340, margin=dict(l=10, r=10, t=10, b=10), legend=dict(orientation="h", y=1.08))
-            st.plotly_chart(fig_time, use_container_width=True)
+        else:
+            story_title("Tráfego permitido e mitigado ao longo das horas")
+        if not hourly.empty:
+            allowed_series = hourly.loc[hourly["categoria"] == "Permitido", ["hour_utc", "reqs"]]
+            blocked_series = hourly.loc[hourly["categoria"] == "Bloqueado (WAF)", ["hour_utc", "reqs"]]
+            fig_time = go.Figure()
+            fig_time.add_trace(
+                go.Scatter(
+                    x=allowed_series["hour_utc"],
+                    y=allowed_series["reqs"],
+                    name="Permitido",
+                    mode="lines+markers",
+                    line=dict(color=COLORS["allowed"], width=2.4),
+                )
+            )
+            fig_time.add_trace(
+                go.Scatter(
+                    x=blocked_series["hour_utc"],
+                    y=blocked_series["reqs"],
+                    name="Bloqueado (WAF)",
+                    mode="lines+markers",
+                    line=dict(color=COLORS["blocked"], width=2.2),
+                    yaxis="y2",
+                )
+            )
+            fig_time.update_layout(
+                xaxis_title="Hora (UTC)",
+                yaxis=dict(title="Permitido", rangemode="tozero"),
+                yaxis2=dict(title="Bloqueado", overlaying="y", side="right", rangemode="tozero", showgrid=False),
+            )
+            apply_chart_layout(fig_time, height=340)
+            render_chart(fig_time)
+        else:
+            empty_state("Sem timestamps suficientes para montar a série horária.")
 
     with col_r:
-        st.subheader("Funil de Defesa (Defense-in-Depth)")
-        funnel_stages = ["Total Eyeball", "Passaram pelo WAF", "Correlacionados (userId)", "Threat Intel Hits", "Alertas Alta Confiança"]
-        funnel_vals = [total_events, allowed, matched_users, ti_hits, len(alerts)]
-        fig_funnel = go.Figure(
-            go.Funnel(
-                y=funnel_stages,
-                x=funnel_vals,
-                textinfo="value+percent initial",
-                marker=dict(color=["#1f77b4", "#00C49F", "#2ecc71", "#f39c12", "#e74c3c"]),
-            )
+        story_title(
+            "Indicadores de defesa nesta janela",
+            "Estes números se relacionam, mas não formam um funil estrito: Threat Intel e alertas podem ocorrer em recortes diferentes.",
         )
-        fig_funnel.update_layout(height=340, margin=dict(l=10, r=10, t=10, b=10))
-        st.plotly_chart(fig_funnel, use_container_width=True)
+        defense_rows = [
+            ("Total eyeball", total_events),
+            ("Passaram pelo WAF", allowed),
+            ("Mitigados pelo WAF", blocked),
+            ("Correlacionados (userId)", matched_users),
+            ("Threat Intel hits", ti_hits),
+            ("TI permitido", int(ti_allowed or 0)),
+            ("Alertas", len(alerts)),
+        ]
+        st.dataframe(
+            pd.DataFrame(
+                {
+                    "Indicador": [name for name, _ in defense_rows],
+                    "Eventos": [fmt_int(value) for _, value in defense_rows],
+                    "Participação": [
+                        fmt_pct((value / total_events * 100) if total_events else 0) for _, value in defense_rows
+                    ],
+                }
+            ),
+            use_container_width=True,
+            hide_index=True,
+            height=320,
+        )
 
-    st.subheader("Alertas Disparados (Regras Calibradas Fase 2 + MITRE ATT&CK)")
+    story_title(
+        (
+            f"{fmt_int(len(alerts))} {'alerta' if len(alerts) == 1 else 'alertas'} para triagem"
+            if alerts
+            else "Nenhum alerta crítico neste recorte"
+        ),
+        "A tabela abaixo preserva regra, severidade, entidade e resumo gerados pelo detector.",
+    )
     if alerts:
         df_alerts = pd.DataFrame(alerts)
         show_cols = [
@@ -370,19 +709,100 @@ with tab1:
             for c in ["severity", "rule", "mitre_technique", "entity", "summary", "detected_at_utc"]
             if c in df_alerts.columns
         ]
-        st.dataframe(df_alerts[show_cols], use_container_width=True)
+        st.dataframe(style_alerts(df_alerts[show_cols]), use_container_width=True, hide_index=True)
     else:
         st.success("Nenhum alerta crítico (alta confiança) no período — 0 falsos positivos!")
 
+    story_title("Fila de casos para decisão humana")
+    st.caption("Challenge Cloudflare continua desligado. Aprovar no dashboard não chama a Cloudflare.")
+    visible_cases = [c for c in open_cases if c.get("status") in {"open", "ack", "needs_hitl"}]
+    if visible_cases:
+        st.dataframe(pd.DataFrame(visible_cases), use_container_width=True, hide_index=True)
+        case_ids = [str(c.get("case_id")) for c in visible_cases]
+        chosen_case = st.selectbox("Caso", case_ids)
+        actor = st.text_input("Analista", value=os.getenv("SECOPS_ANALYST", "soc-analyst"))
+        b_ack, b_fp, b_hitl, b_close = st.columns(4)
+        decision = None
+        if b_ack.button("Ack"):
+            decision = "ack"
+        if b_fp.button("Falso positivo"):
+            decision = "false_positive"
+        if b_hitl.button("Precisa HITL"):
+            decision = "needs_hitl"
+        if b_close.button("Fechar"):
+            decision = "closed"
+        if decision and selected_mode == "s3" and S3_CFG is not None:
+            try:
+                updated, audit = apply_case_decision(open_cases, chosen_case, decision, actor or "soc-analyst")
+                client = _make_boto_client(S3_CFG)
+                client.put_object(
+                    Bucket=S3_CFG.bucket_gold,
+                    Key=OPEN_CASES_KEY,
+                    Body=json.dumps({"cases": updated, "updated_at_utc": now_utc.isoformat()}, ensure_ascii=False).encode("utf-8"),
+                )
+                prior_audit = load_s3_json(S3_CFG, HITL_AUDIT_KEY)
+                trail = prior_audit.get("events") if isinstance(prior_audit, dict) else []
+                if not isinstance(trail, list):
+                    trail = []
+                trail.append(audit)
+                client.put_object(
+                    Bucket=S3_CFG.bucket_gold,
+                    Key=HITL_AUDIT_KEY,
+                    Body=json.dumps({"events": trail[-200:], "updated_at_utc": now_utc.isoformat()}, ensure_ascii=False).encode(
+                        "utf-8"
+                    ),
+                )
+                st.success(f"Caso {chosen_case} atualizado para {decision}. Cloudflare não foi acionada.")
+            except Exception as exc:
+                st.warning(
+                    "Não foi possível gravar a decisão no Gold (chave do dashboard é somente leitura). "
+                    f"O detector continua abrindo casos. Detalhe: {exc}"
+                )
+        elif decision:
+            st.info("A decisão HITL só é persistida no modo MinIO Produção (S3 Live).")
+    else:
+        st.info("Nenhum caso aberto no Gold.")
+
+    if phase3_obs:
+        with st.expander("CrowdSec em observação"):
+            st.json(
+                {
+                    "mode": phase3_obs.get("mode", "simulation"),
+                    "cloudflare_node_enabled": False,
+                    "crowdsec_bouncer_enabled": False,
+                    "alerts": phase3_obs.get("alerts"),
+                    "open_cases": phase3_obs.get("open_cases"),
+                    "false_positives": phase3_obs.get("false_positives"),
+                    "note": phase3_obs.get("note"),
+                }
+            )
+
     c_dq, c_ti = st.columns(2)
     with c_dq:
-        st.subheader("Data Quality Checks")
+        story_title("A qualidade dos dados sustenta os alertas?")
         if dq.get("checks"):
-            st.dataframe(pd.DataFrame(dq["checks"]), use_container_width=True)
+            render_checks(list(dq["checks"]))
+        elif dq:
+            legacy_rows = [
+                {"campo": key, "valor": dq.get(key)}
+                for key in (
+                    "date",
+                    "passed",
+                    "silver_rows",
+                    "users_matched",
+                    "loki_join_rate",
+                    "non_eyeball_events",
+                    "threat_intel_cidrs",
+                    "checked_at_utc",
+                )
+                if key in dq
+            ]
+            st.caption("Relatório no formato anterior à suíte `checks[]`. O próximo run da Fase 1 grava o formato novo.")
+            st.dataframe(pd.DataFrame(legacy_rows), use_container_width=True, hide_index=True)
         else:
-            st.info("Relatório de Data Quality não encontrado para esta janela.")
+            empty_state("Relatório de Data Quality não encontrado para esta janela.")
     with c_ti:
-        st.subheader("Top IPs com Match em Threat Intel")
+        story_title("Quais IPs de Threat Intel aparecem, e o WAF segurou?")
         if ti_hits > 0:
             ti_df = con.execute(
                 f"""
@@ -400,41 +820,75 @@ with tab1:
                 LIMIT 15
                 """
             ).df()
-            st.dataframe(ti_df, use_container_width=True)
+            st.dataframe(ti_df, use_container_width=True, hide_index=True)
         else:
-            st.info("Nenhum hit em Threat Intel.")
+            empty_state("Nenhum hit em Threat Intel.")
 
 with tab2:
+    story_title(
+        geo_headline(facts),
+        "Volume concentrado em um país esconde origem de bloqueios. Por isso o ranking de mitigações aparece ao lado.",
+    )
     g1, g2 = st.columns(2)
     with g1:
-        st.subheader("Top 10 Países por Volume")
         geo_df = con.execute(
             f"""
             SELECT
                 UPPER(COALESCE(ClientCountry, 'N/A')) AS country,
-                CASE WHEN COALESCE(SecurityAction, '') = 'block' THEN 'Bloqueado' ELSE 'Permitido' END AS status,
+                SUM(CASE WHEN COALESCE(SecurityAction, '') = '' THEN 1 ELSE 0 END) AS permitido,
+                SUM(CASE WHEN COALESCE(SecurityAction, '') <> '' THEN 1 ELSE 0 END) AS bloqueado,
                 COUNT(*) AS reqs
             FROM {SILVER_SRC}
-            GROUP BY 1, 2
+            GROUP BY 1
             ORDER BY reqs DESC
-            LIMIT 20
+            LIMIT 10
             """
         ).df()
         if not geo_df.empty:
+            geo_long = geo_df.melt(
+                id_vars=["country"],
+                value_vars=["permitido", "bloqueado"],
+                var_name="status",
+                value_name="volume",
+            )
             fig_geo = px.bar(
-                geo_df,
-                x="reqs",
+                geo_long,
+                x="volume",
                 y="country",
                 color="status",
                 orientation="h",
-                color_discrete_map={"Permitido": "#00C49F", "Bloqueado": "#FF4B4B"},
-                labels={"reqs": "Requisições", "country": "País"},
+                color_discrete_map={"permitido": COLORS["allowed"], "bloqueado": COLORS["blocked"]},
+                labels={"volume": "Requisições", "country": "País", "status": "Ação"},
             )
-            fig_geo.update_layout(height=340, margin=dict(l=10, r=10, t=10, b=10), yaxis=dict(categoryorder="total ascending"))
-            st.plotly_chart(fig_geo, use_container_width=True)
+            fig_geo.update_layout(yaxis=dict(categoryorder="total ascending"), barmode="stack")
+            apply_chart_layout(fig_geo, height=340)
+            render_chart(fig_geo)
+        blocked_geo = con.execute(
+            f"""
+            SELECT UPPER(COALESCE(ClientCountry, 'N/A')) AS country, COUNT(*) AS bloqueados
+            FROM {SILVER_SRC}
+            WHERE COALESCE(SecurityAction, '') <> ''
+            GROUP BY 1
+            ORDER BY bloqueados DESC
+            LIMIT 8
+            """
+        ).df()
+        if not blocked_geo.empty:
+            story_title("Países com mais mitigações do WAF")
+            fig_blk = px.bar(
+                blocked_geo,
+                x="bloqueados",
+                y="country",
+                orientation="h",
+                labels={"bloqueados": "Mitigações", "country": "País"},
+                color_discrete_sequence=[COLORS["blocked"]],
+            )
+            fig_blk.update_layout(yaxis=dict(categoryorder="total ascending"))
+            apply_chart_layout(fig_blk, height=280, legend=False)
+            render_chart(fig_blk)
 
     with g2:
-        st.subheader("Top 10 ASNs (Tráfego Permitido)")
+        story_title("ASNs que concentram o tráfego permitido")
         asn_df = con.execute(
             f"""
             SELECT
@@ -455,18 +909,23 @@ with tab2:
                 y="asn",
                 orientation="h",
                 hover_data=["distinct_ips"],
-                color_discrete_sequence=["#3b82f6"],
+                color_discrete_sequence=[COLORS["accent"]],
                 labels={"reqs": "Requisições", "asn": "ASN"},
             )
-            fig_asn.update_layout(height=340, margin=dict(l=10, r=10, t=10, b=10), yaxis=dict(categoryorder="total ascending"))
-            st.plotly_chart(fig_asn, use_container_width=True)
+            fig_asn.update_layout(yaxis=dict(categoryorder="total ascending"))
+            apply_chart_layout(fig_asn, height=340, legend=False)
+            render_chart(fig_asn)
 
-    st.subheader("Comportamento por Usuário Autenticado (`user_ip_daily`)")
+    story_title(
+        identity_headline(facts),
+        "A tabela Gold `user_ip_daily` continua integral; a ordenação prioriza sinais de risco já existentes.",
+    )
     if not df_users.empty:
-        sort_cols = [c for c in ["distinct_regions", "distinct_ips", "total_requests"] if c in df_users.columns]
-        st.dataframe(df_users.sort_values(sort_cols, ascending=False), use_container_width=True)
+        sort_cols = [c for c in ["threat_intel_hits", "distinct_regions", "distinct_ips", "total_requests"] if c in df_users.columns]
+        view_users = df_users.sort_values(sort_cols, ascending=False, na_position="last") if sort_cols else df_users
+        st.dataframe(view_users, use_container_width=True, hide_index=True)
     else:
-        st.info("Sem correlações de usuário disponíveis.")
+        empty_state("Sem correlações de usuário disponíveis.")
 
 with tab3:
     api_stats = con.execute(
@@ -486,12 +945,43 @@ with tab3:
         LIMIT 15
         """
     ).df()
+    if not api_stats.empty:
+        worst = api_stats.sort_values("p95_ms", ascending=False).iloc[0]
+        facts["worst_p95_path"] = str(worst["path"] or worst["host"])
+        facts["worst_p95_ms"] = float(worst["p95_ms"]) if pd.notna(worst["p95_ms"]) else None
+
+    story_title(
+        api_headline(facts),
+        "Somente tráfego permitido. Erros 5xx e p95 alto são o ponto de partida; o volume vem depois.",
+    )
+    render_kpis(
+        [
+            {"label": "Permitidos", "value": fmt_int(allowed), "sub": "base desta aba"},
+            {
+                "label": "Erros 4xx",
+                "value": fmt_int(facts["errors_4xx"]),
+                "sub": fmt_pct((facts["errors_4xx"] / allowed * 100) if allowed else 0),
+                "tone": "warn" if facts["errors_4xx"] else "",
+            },
+            {
+                "label": "Erros 5xx",
+                "value": fmt_int(facts["errors_5xx"]),
+                "sub": fmt_pct((facts["errors_5xx"] / allowed * 100) if allowed else 0),
+                "tone": "alert" if facts["errors_5xx"] else "",
+            },
+            {
+                "label": "Pior p95",
+                "value": f"{facts['worst_p95_ms']:.0f} ms" if facts.get("worst_p95_ms") is not None else "n/d",
+                "sub": str(facts.get("worst_p95_path") or "entre as rotas líderes"),
+            },
+        ]
+    )
 
     a1, a2 = st.columns([3, 2])
     with a1:
-        st.subheader("Latência p50 vs. p95 (ms) — Top 10 Rotas")
+        story_title("Onde a latência p95 se destaca nas rotas líderes")
         if not api_stats.empty:
-            top10 = api_stats.head(10).melt(
+            top10 = api_stats.sort_values("p95_ms", ascending=False).head(10).melt(
                 id_vars=["path"], value_vars=["p50_ms", "p95_ms"], var_name="percentil", value_name="ms"
             )
             fig_lat = px.bar(
@@ -501,14 +991,15 @@ with tab3:
                 color="percentil",
                 barmode="group",
                 orientation="h",
-                color_discrete_map={"p50_ms": "#00C49F", "p95_ms": "#f39c12"},
-                labels={"ms": "TTFB (ms)", "path": "Rota"},
+                color_discrete_map={"p50_ms": COLORS["allowed"], "p95_ms": COLORS["warning"]},
+                labels={"ms": "TTFB (ms)", "path": "Rota", "percentil": "Percentil"},
             )
-            fig_lat.update_layout(height=360, margin=dict(l=10, r=10, t=10, b=10), yaxis=dict(categoryorder="total ascending"))
-            st.plotly_chart(fig_lat, use_container_width=True)
+            fig_lat.update_layout(yaxis=dict(categoryorder="total ascending"))
+            apply_chart_layout(fig_lat, height=380)
+            render_chart(fig_lat)
 
     with a2:
-        st.subheader("Status HTTP (Tráfego Permitido)")
+        story_title("Como se distribuem os status HTTP permitidos")
         status_df = con.execute(
             f"""
             SELECT CAST(EdgeResponseStatus AS VARCHAR) AS status, COUNT(*) AS reqs
@@ -519,61 +1010,129 @@ with tab3:
             """
         ).df()
         if not status_df.empty:
-            fig_st = px.pie(status_df, names="status", values="reqs", hole=0.45)
-            fig_st.update_layout(height=360, margin=dict(l=10, r=10, t=10, b=10))
-            st.plotly_chart(fig_st, use_container_width=True)
+            family_df = status_df.copy()
+            family_df["code"] = pd.to_numeric(family_df["status"], errors="coerce")
+            family_df["familia"] = family_df["code"].apply(
+                lambda code: (
+                    "2xx"
+                    if pd.notna(code) and 200 <= code < 300
+                    else "3xx"
+                    if pd.notna(code) and 300 <= code < 400
+                    else "4xx"
+                    if pd.notna(code) and 400 <= code < 500
+                    else "5xx"
+                    if pd.notna(code) and code >= 500
+                    else "outros"
+                )
+            )
+            family_totals = family_df.groupby("familia", as_index=False)["reqs"].sum()
+            fig_st = px.bar(
+                family_totals,
+                x="reqs",
+                y="familia",
+                orientation="h",
+                labels={"reqs": "Requisições", "familia": "Família"},
+                color="familia",
+                color_discrete_map={
+                    "2xx": COLORS["allowed"],
+                    "3xx": COLORS["accent"],
+                    "4xx": COLORS["warning"],
+                    "5xx": COLORS["blocked"],
+                    "outros": COLORS["muted"],
+                },
+            )
+            fig_st.update_layout(yaxis=dict(categoryorder="array", categoryarray=["outros", "5xx", "4xx", "3xx", "2xx"]))
+            apply_chart_layout(fig_st, height=380, legend=False)
+            render_chart(fig_st)
+            non_2xx = status_df[pd.to_numeric(status_df["status"], errors="coerce").fillna(0) >= 300]
+            if not non_2xx.empty:
+                st.caption("Status fora de 2xx")
+                st.dataframe(non_2xx, use_container_width=True, hide_index=True, height=220)
 
-    st.subheader("Detalhamento das Top Rotas")
-    st.dataframe(api_stats, use_container_width=True)
+    story_title("Detalhamento das rotas com mais volume permitido")
+    if not api_stats.empty:
+        table = api_stats.copy()
+        table["error_rate"] = (table["errors_4xx_5xx"] / table["reqs"] * 100).round(1)
+        st.dataframe(table, use_container_width=True, hide_index=True)
+    else:
+        empty_state("Sem rotas permitidas para detalhar nesta janela.")
 
 with tab4:
-    st.subheader("Medidor FinOps — Cloudflare Free Tier (Meta: US$ 0,00/mês)")
+    story_title(
+        "O cenário de custo continua em US$ 0,00 enquanto o volume ficar dentro da franquia",
+        "O slider é uma simulação mensal. Ele não substitui o volume observado na janela carregada.",
+    )
     avg_uncompressed_bytes = 1050
     est_monthly_reqs = st.slider("Volume mensal estimado (milhões de requisições eyeball)", 1.0, 30.0, 5.5, 0.5)
     logpush_gb = (est_monthly_reqs * 1_000_000 * avg_uncompressed_bytes) / (1024**3)
     r2_gb = logpush_gb / 6.0
     logpush_cost = max(0.0, logpush_gb - 25.0) * 0.03
     r2_cost = max(0.0, r2_gb - 10.0) * 0.015
+    remaining_lp = 25.0 - logpush_gb
+    remaining_r2 = 10.0 - r2_gb
+
+    render_kpis(
+        [
+            {"label": "Eventos observados", "value": fmt_int(total_events), "sub": "na janela atual, não no mês"},
+            {"label": "Logpush estimado", "value": f"{logpush_gb:.1f} GB".replace(".", ","), "sub": "franquia 25 GB"},
+            {"label": "R2 estimado", "value": f"{r2_gb:.1f} GB".replace(".", ","), "sub": "franquia 10 GB"},
+            {
+                "label": "Custo mensal",
+                "value": f"US$ {logpush_cost + r2_cost:.2f}",
+                "sub": "Logpush + R2 + egress",
+                "tone": "alert" if (logpush_cost + r2_cost) > 0 else "",
+            },
+        ]
+    )
 
     g_lp, g_r2 = st.columns(2)
     with g_lp:
         fig_lp = go.Figure(
             go.Indicator(
-                mode="gauge+number+delta",
+                mode="gauge+number",
                 value=round(logpush_gb, 2),
-                title={"text": "Logpush Bruto (GB / 25 GB grátis)"},
-                delta={"reference": 25, "increasing": {"color": "#e74c3c"}, "decreasing": {"color": "#00C49F"}},
+                title={"text": "Logpush bruto (GB / 25 GB grátis)"},
                 gauge={
                     "axis": {"range": [0, 35]},
-                    "bar": {"color": "#00C49F" if logpush_gb <= 25 else "#e74c3c"},
-                    "threshold": {"line": {"color": "#f39c12", "width": 4}, "thickness": 0.75, "value": 25},
+                    "bar": {"color": COLORS["allowed"] if logpush_gb <= 25 else COLORS["blocked"]},
+                    "threshold": {"line": {"color": COLORS["warning"], "width": 4}, "thickness": 0.75, "value": 25},
                 },
             )
         )
-        fig_lp.update_layout(height=280, margin=dict(l=20, r=20, t=40, b=10))
-        st.plotly_chart(fig_lp, use_container_width=True)
+        apply_chart_layout(fig_lp, height=260, legend=False)
+        render_chart(fig_lp)
+        st.caption(
+            f"Folga estimada: {remaining_lp:.1f} GB".replace(".", ",")
+            if remaining_lp >= 0
+            else f"Acima da franquia em {abs(remaining_lp):.1f} GB".replace(".", ",")
+        )
 
     with g_r2:
         fig_r2 = go.Figure(
             go.Indicator(
-                mode="gauge+number+delta",
+                mode="gauge+number",
                 value=round(r2_gb, 2),
                 title={"text": "R2 Storage .gz (GB / 10 GB grátis)"},
-                delta={"reference": 10, "increasing": {"color": "#e74c3c"}, "decreasing": {"color": "#00C49F"}},
                 gauge={
                     "axis": {"range": [0, 15]},
-                    "bar": {"color": "#3b82f6" if r2_gb <= 10 else "#e74c3c"},
-                    "threshold": {"line": {"color": "#f39c12", "width": 4}, "thickness": 0.75, "value": 10},
+                    "bar": {"color": COLORS["accent"] if r2_gb <= 10 else COLORS["blocked"]},
+                    "threshold": {"line": {"color": COLORS["warning"], "width": 4}, "thickness": 0.75, "value": 10},
                 },
             )
         )
-        fig_r2.update_layout(height=280, margin=dict(l=20, r=20, t=40, b=10))
-        st.plotly_chart(fig_r2, use_container_width=True)
-
-    st.metric("Custo Mensal Estimado Total (Logpush + R2 + Egress)", f"US$ {logpush_cost + r2_cost:.2f}")
+        apply_chart_layout(fig_r2, height=260, legend=False)
+        render_chart(fig_r2)
+        st.caption(
+            f"Folga estimada: {remaining_r2:.1f} GB".replace(".", ",")
+            if remaining_r2 >= 0
+            else f"Acima da franquia em {abs(remaining_r2):.1f} GB".replace(".", ",")
+        )
 
 with tab5:
-    st.subheader("🤖 SOC Copilot — Investigação Assistida Multi-LLM (Read-Only)")
+    story_title(
+        "Investigue o alerta, o IP ou o usuário com evidência somente leitura",
+        "O Copilot consulta o DuckDB em modo read-only e sanitiza evidências antes de qualquer LLM.",
+    )
     st.caption(
         "Suporta OpenRouter, DeepSeek, OpenAI, Google Gemini e Anthropic Claude · Proteção contra Prompt Injection em logs HTTP · DuckDB estritamente Read-Only"
     )
@@ -593,7 +1152,7 @@ with tab5:
     with p3:
         if PROD_MODE and env_api_key:
             api_key = env_api_key
-            st.text_input("API Key", value="🔒 Carregada via variável de ambiente", disabled=True)
+            st.text_input("API Key", value="Carregada via variável de ambiente", disabled=True)
         else:
             api_key = st.text_input(
                 "API Key (ou deixe vazio para usar LLM_API_KEY do ambiente)",
@@ -611,47 +1170,49 @@ with tab5:
 
     if mode == "Alerta Detectado":
         if not alerts:
-            st.info("Nenhum alerta disponível neste dataset para triagem.")
+            empty_state("Nenhum alerta disponível neste dataset para triagem.")
         else:
             labels = [f"[{a['severity']}] {a['rule']} — {a['entity']}" for a in alerts]
             chosen_idx = st.selectbox("Selecione o alerta:", range(len(labels)), format_func=lambda i: labels[i])
             chosen_alert = alerts[chosen_idx]
+            if chosen_alert.get("summary"):
+                st.info(str(chosen_alert["summary"]))
 
             b1, b2 = st.columns([2, 2])
             with b1:
-                run_triage = st.button("🔎 Investigar Alerta com SOC Copilot", type="primary")
+                run_triage = st.button("Investigar alerta com SOC Copilot", type="primary")
             with b2:
                 send_soar = False
                 if soar_url and soar_secret:
-                    send_soar = st.button("🛡️ Aprovar e enviar para n8n AI-SOAR (Human-in-the-Loop)")
+                    send_soar = st.button("Aprovar e enviar para n8n AI-SOAR (Human-in-the-Loop)")
 
             if run_triage:
                 with st.spinner("Coletando evidências forenses no DuckDB e consultando LLM..."):
                     evidence, report = copilot.triage_alert(chosen_alert)
                 st.markdown(report)
-                with st.expander("📋 Evidências Forenses Sanitizadas (enviadas ao LLM)"):
+                with st.expander("Evidências forenses sanitizadas (enviadas ao LLM)"):
                     st.json(evidence)
 
             if send_soar:
-                raw_body = json.dumps(chosen_alert, ensure_ascii=False, default=str).encode("utf-8")
-                headers = {"Content-Type": "application/json", **sign_webhook_payload(raw_body, soar_secret)}
                 try:
-                    resp = requests.post(soar_url, data=raw_body, headers=headers, timeout=15)
-                    if resp.status_code < 300:
-                        st.success(f"Enviado ao n8n AI-SOAR com assinatura HMAC-SHA256 (HTTP {resp.status_code}).")
-                    else:
-                        st.error(f"Falha ao enviar para o n8n AI-SOAR (HTTP {resp.status_code}): {resp.text[:200]}")
+                    approved_payload = {
+                        **chosen_alert,
+                        "human_approved": True,
+                        "approval_source": "dashboard_hitl",
+                    }
+                    resp = post_signed_webhook(soar_url, approved_payload, secret=soar_secret, timeout=15)
+                    st.success(f"Enviado e confirmado pelo n8n AI-SOAR via HMAC-SHA256 (HTTP {resp.status_code}).")
                 except Exception as exc:
-                    st.error(f"Erro de conexão com o n8n AI-SOAR: {exc}")
+                    st.error(f"Falha ao enviar/autenticar no n8n AI-SOAR: {exc}")
 
     elif mode == "IP Específico":
         target_ip = st.text_input("Digite o IP para investigação forense:", placeholder="198.51.100.77")
-        if st.button("🔎 Investigar IP", type="primary") and target_ip.strip():
+        if st.button("Investigar IP", type="primary") and target_ip.strip():
             ev = copilot.investigate_ip(target_ip.strip())
             st.json(ev)
 
     else:
         target_uid = st.text_input("Digite o user_id:", placeholder="usr-financeiro-02")
-        if st.button("🔎 Investigar Usuário", type="primary") and target_uid.strip():
+        if st.button("Investigar usuário", type="primary") and target_uid.strip():
             ev = copilot.investigate_user(target_uid.strip())
             st.json(ev)

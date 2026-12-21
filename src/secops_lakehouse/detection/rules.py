@@ -4,11 +4,27 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import html
 from typing import Any
 
 import pandas as pd
 
+from collections.abc import Iterable
+
+from secops_lakehouse.detection.ip_safety import is_infra_allowlisted
+from secops_lakehouse.detection.uri_redaction import redact_sensitive_uri
+
 IGNORED_BENIGN_PATHS = {"/.well-known/security.txt"}
+# Static assets of the Cloudflare block/error page. They are served with 200 and an empty SecurityAction
+# right after the WAF blocked the real request, so they would otherwise raise THREAT_INTEL_ALLOWED_200.
+IGNORED_BENIGN_PATH_PREFIXES = ("/cdn-cgi/styles/",)
+# Observation-style rules re-trigger until the daily baseline learns the new value; throttle them per day.
+RULE_COOLDOWN_SECONDS: dict[str, int] = {"NEW_ASN_FOR_USER": 86400}
+C2_FEED_KEYWORDS = ("feodo", "c2", "botnet")
+LOGIN_AUTH_PREFIXES = ("/api/auth/callback/", "/api/auth/login", "/api/auth/signin")
+SESSION_AUTH_PATH = "/api/auth/session"
+SHARED_EGRESS_MIN_USERS = 5
+SHARED_EGRESS_FAIL_SUCCESS_RATIO = 3
 
 
 @dataclass
@@ -29,12 +45,86 @@ class Alert:
         return asdict(self)
 
 
+def _has_impossible_travel_within_gap(grp: pd.DataFrame, max_travel_gap_seconds: int) -> bool:
+    """Return True if distinct `(geo_key, ClientIP)` observations occur within `max_travel_gap_seconds`.
+
+    When `EdgeStartTimestamp` is absent or unparseable (e.g. minimal unit-test rows representing a single
+    15-minute detector window), falls back to True because the caller already scoped the window.
+    """
+    if "EdgeStartTimestamp" not in grp.columns:
+        return True
+    ts_series = pd.to_datetime(grp["EdgeStartTimestamp"], utc=True, errors="coerce")
+    if ts_series.isna().all():
+        return True
+
+    valid = grp.assign(event_ts=ts_series).dropna(subset=["event_ts", "ClientIP", "geo_key"]).sort_values("event_ts")
+    if valid.empty:
+        return True
+
+    # Keep up to 2 most recent distinct-IP observations per geo_key to compute minimum cross-region gap in O(N)
+    latest_by_geo: dict[str, list[tuple[pd.Timestamp, str]]] = {}
+    for event_ts, geo_key, client_ip in zip(
+        valid["event_ts"].tolist(),
+        valid["geo_key"].astype(str).tolist(),
+        valid["ClientIP"].astype(str).tolist(),
+        strict=True,
+    ):
+        cur_ts = event_ts
+        cur_geo = geo_key
+        cur_ip = client_ip
+
+        for prev_geo, entries in latest_by_geo.items():
+            if prev_geo == cur_geo:
+                continue
+            for prev_ts, prev_ip in entries:
+                if prev_ip != cur_ip and (cur_ts - prev_ts).total_seconds() <= max_travel_gap_seconds:
+                    return True
+
+        cur_entries = [item for item in latest_by_geo.get(cur_geo, []) if item[1] != cur_ip]
+        cur_entries.append((cur_ts, cur_ip))
+        latest_by_geo[cur_geo] = cur_entries[-2:]
+
+    return False
+
+
+def _classify_ti_mitre(sources: list[str]) -> tuple[str, str]:
+    """Map Threat Intel match to C2 only when a C2/botnet feed matched; otherwise Initial Access."""
+    lowered = " ".join(s.lower() for s in sources)
+    if any(kw in lowered for kw in C2_FEED_KEYWORDS):
+        return ("TA0011 - Command and Control", "T1071.001 - Web Protocols")
+    return ("TA0001 - Initial Access", "T1190 - Exploit Public-Facing Application")
+
+
+def _protected_ip_list(protected_ips: Iterable[str] | None) -> list[str]:
+    return [str(x).strip() for x in (protected_ips or []) if str(x).strip()]
+
+
+def _ip_allowlisted(ip: object, protected_ips: list[str]) -> bool:
+    return is_infra_allowlisted(str(ip) if ip is not None else None, protected_ips)
+
+
+def _auth_path(uri: object) -> str:
+    return str(uri or "").split("?", 1)[0]
+
+
+def _is_login_auth_path(uri: object) -> bool:
+    path = _auth_path(uri)
+    return any(path.startswith(prefix) for prefix in LOGIN_AUTH_PREFIXES)
+
+
+def _is_auth_success_path(uri: object) -> bool:
+    path = _auth_path(uri)
+    return _is_login_auth_path(path) or path == SESSION_AUTH_PATH
+
+
 def evaluate_window(
     df_events: pd.DataFrame,
     df_baseline: pd.DataFrame | None = None,
     min_baseline_days: int = 3,
+    max_travel_gap_seconds: int = 3600,
+    protected_ips: Iterable[str] | None = None,
 ) -> list[Alert]:
-    """Run all 4 Phase-2 detection rules over an enriched event window DataFrame.
+    """Run Phase-2 detection rules over an enriched event window DataFrame.
 
     Expected columns in `df_events`:
     - ClientIP, ClientASN, ClientCountry, ClientRegionCode, ClientCity, ClientDeviceType
@@ -49,9 +139,16 @@ def evaluate_window(
 
     sec = df_events["SecurityAction"].fillna("") if "SecurityAction" in df_events.columns else pd.Series([""] * len(df_events))
     uri = df_events["ClientRequestURI"].fillna("") if "ClientRequestURI" in df_events.columns else pd.Series([""] * len(df_events))
+    uri_path = uri.astype(str).str.split("?", n=1).str[0]
 
-    # Focus ONLY on traffic that passed WAF and exclude benign well-known scans
-    allowed = df_events[(sec == "") & (~uri.isin(IGNORED_BENIGN_PATHS))].copy()
+    # Focus ONLY on traffic that passed WAF (SecurityAction == "") and exclude benign well-known scans
+    benign_asset = uri_path.isin(IGNORED_BENIGN_PATHS) | uri_path.str.startswith(IGNORED_BENIGN_PATH_PREFIXES)
+    allowed = df_events[(sec == "") & (~benign_asset)].copy()
+    if allowed.empty:
+        return []
+
+    allowlist = _protected_ip_list(protected_ips)
+    allowed = allowed[~allowed["ClientIP"].map(lambda ip: _ip_allowlisted(ip, allowlist))].copy()
     if allowed.empty:
         return []
 
@@ -60,7 +157,8 @@ def evaluate_window(
     for ip, grp in ti_ok.groupby("ClientIP"):
         sources = sorted({s for s in grp["threat_sources"].dropna().astype(str) if s})
         hosts = sorted(grp["ClientRequestHost"].dropna().astype(str).unique().tolist())[:3]
-        uris = sorted(grp["ClientRequestURI"].dropna().astype(str).unique().tolist())[:3]
+        uris = sorted({redact_sensitive_uri(u) for u in grp["ClientRequestURI"].dropna().astype(str).unique()})[:3]
+        tactic, technique = _classify_ti_mitre(sources)
         alerts.append(
             Alert(
                 rule="THREAT_INTEL_ALLOWED_200",
@@ -78,14 +176,14 @@ def evaluate_window(
                     "hits": int(len(grp)),
                 },
                 detected_at_utc=now_iso,
-                mitre_tactic="TA0011 - Command and Control",
-                mitre_technique="T1071.001 - Web Protocols",
+                mitre_tactic=tactic,
+                mitre_technique=technique,
             )
         )
 
-    # Rule 2: Impossible Travel across distinct states/countries in same 15m window
+    # Rule 2: Impossible Travel across distinct states/countries within max_travel_gap_seconds
     # Ignore missing/empty country or region (e.g. schema drift / GeoIP gaps producing "BR-")
-    # and require >= 2 distinct client IPs to avoid GeoIP jitter on a single IP.
+    # and require >= 2 distinct client IPs within the time gap to avoid GeoIP jitter & legitimate day-long travel.
     users_df = allowed[allowed["user_id"].notna()].copy()
     if not users_df.empty:
         country_clean = users_df["ClientCountry"].fillna("").astype(str).str.strip().str.upper()
@@ -96,7 +194,7 @@ def evaluate_window(
         for uid, grp in geo_users_df.groupby("user_id"):
             geos = sorted(grp["geo_key"].unique().tolist())
             distinct_ips = sorted(grp["ClientIP"].dropna().astype(str).unique().tolist())
-            if len(geos) >= 2 and len(distinct_ips) >= 2:
+            if len(geos) >= 2 and len(distinct_ips) >= 2 and _has_impossible_travel_within_gap(grp, max_travel_gap_seconds):
                 ips = distinct_ips[:4]
                 asns = sorted({int(a) for a in grp["ClientASN"].dropna().unique()})
                 alerts.append(
@@ -150,32 +248,228 @@ def evaluate_window(
                         },
                         detected_at_utc=now_iso,
                         mitre_tactic="TA0001 - Initial Access",
-                        mitre_technique="T1078.004 - Cloud Accounts",
+                        mitre_technique="T1078 - Valid Accounts",
                     )
                 )
 
-    # Rule 4: Auth brute force followed by 200 OK
-    allowed["is_401_auth"] = (
-        (allowed["EdgeResponseStatus"] == 200) * 0
-        + ((allowed["EdgeResponseStatus"] == 401) & (allowed["ClientRequestURI"].fillna("").str.startswith("/api/auth/"))).astype(int)
+            known_asns = set()
+            if "known_asns" in mature.columns and row.get("known_asns") is not None:
+                known_asns = {int(a) for a in row["known_asns"] if pd.notna(a)}
+            known_devices = set()
+            if "known_devices" in mature.columns and row.get("known_devices") is not None:
+                known_devices = {str(d) for d in row["known_devices"] if str(d)}
+            seen_asns = {int(a) for a in grp["ClientASN"].dropna().unique()} if "ClientASN" in grp.columns else set()
+            seen_devices = (
+                {str(d) for d in grp["ClientDeviceType"].dropna().astype(str).unique() if str(d)}
+                if "ClientDeviceType" in grp.columns
+                else set()
+            )
+            new_asns = sorted(seen_asns - known_asns) if known_asns else []
+            new_devices = sorted(seen_devices - known_devices) if known_devices else []
+            if new_asns:
+                alerts.append(
+                    Alert(
+                        rule="NEW_ASN_FOR_USER",
+                        severity="MEDIUM",
+                        entity=f"{uid}:asn:{'/'.join(str(a) for a in new_asns)}",
+                        summary=f"Usuário {uid} acessou de ASN inédito ({new_asns})",
+                        details={
+                            "user_id": str(uid),
+                            "new_asns": new_asns,
+                            "known_asns": sorted(known_asns),
+                            "ips": sorted(grp["ClientIP"].dropna().astype(str).unique().tolist())[:4],
+                            "uris": sorted({redact_sensitive_uri(u) for u in grp["ClientRequestURI"].dropna().astype(str).unique()})[:3],
+                            "hits": int(len(grp)),
+                        },
+                        detected_at_utc=now_iso,
+                        mitre_tactic="TA0001 - Initial Access",
+                        mitre_technique="T1078 - Valid Accounts",
+                    )
+                )
+            if new_devices:
+                alerts.append(
+                    Alert(
+                        rule="NEW_DEVICE_FOR_USER",
+                        severity="MEDIUM",
+                        entity=f"{uid}:device:{'/'.join(new_devices)}",
+                        summary=f"Usuário {uid} acessou de dispositivo inédito ({new_devices})",
+                        details={
+                            "user_id": str(uid),
+                            "new_devices": new_devices,
+                            "known_devices": sorted(known_devices),
+                            "ips": sorted(grp["ClientIP"].dropna().astype(str).unique().tolist())[:4],
+                            "asns": sorted({int(a) for a in grp["ClientASN"].dropna().unique()}) if "ClientASN" in grp.columns else [],
+                            "uris": sorted({redact_sensitive_uri(u) for u in grp["ClientRequestURI"].dropna().astype(str).unique()})[:3],
+                            "hits": int(len(grp)),
+                        },
+                        detected_at_utc=now_iso,
+                        mitre_tactic="TA0001 - Initial Access",
+                        mitre_technique="T1078 - Valid Accounts",
+                    )
+                )
+
+    # Rule 4: Auth brute force (>= 20x 401 on /api/auth/*) followed by a login/session success.
+    # Session polling GETs on a shared office NAT are not treated as a successful stuffing burst.
+    is_auth_route = allowed["ClientRequestURI"].fillna("").astype(str).str.startswith("/api/auth/")
+    is_login_route = allowed["ClientRequestURI"].map(_is_login_auth_path)
+    is_success_route = allowed["ClientRequestURI"].map(_is_auth_success_path)
+    allowed["is_401_auth"] = ((allowed["EdgeResponseStatus"] == 401) & is_auth_route).astype(int)
+    allowed["is_login_200"] = ((allowed["EdgeResponseStatus"] == 200) & is_login_route).astype(int)
+    allowed["is_200_auth"] = ((allowed["EdgeResponseStatus"] == 200) & is_success_route).astype(int)
+    by_ip = (
+        allowed.groupby("ClientIP")
+        .agg(
+            auth_401=("is_401_auth", "sum"),
+            login_200=("is_login_200", "sum"),
+            ok_200=("is_200_auth", "sum"),
+        )
+        .reset_index()
     )
-    allowed["is_200"] = (allowed["EdgeResponseStatus"] == 200).astype(int)
-    by_ip = allowed.groupby("ClientIP").agg(auth_401=("is_401_auth", "sum"), ok_200=("is_200", "sum")).reset_index()
+    users_by_ip = (
+        allowed[allowed["user_id"].notna()].groupby("ClientIP")["user_id"].nunique()
+        if "user_id" in allowed.columns
+        else pd.Series(dtype="int64")
+    )
     brute = by_ip[(by_ip["auth_401"] >= 20) & (by_ip["ok_200"] >= 1)]
     for _, r in brute.iterrows():
         ip = str(r["ClientIP"])
+        n_users = int(users_by_ip.get(ip, 0) or 0)
+        login_200 = int(r["login_200"])
+        auth_401 = int(r["auth_401"])
+        shared_egress = n_users >= SHARED_EGRESS_MIN_USERS and auth_401 <= max(login_200, 1) * SHARED_EGRESS_FAIL_SUCCESS_RATIO
+        if shared_egress:
+            continue
         alerts.append(
             Alert(
                 rule="AUTH_BRUTEFORCE_SUCCESS",
                 severity="HIGH",
                 entity=ip,
-                summary=f"Possível brute force bem-sucedido de {ip}: {int(r['auth_401'])}x 401 em /api/auth/ + {int(r['ok_200'])}x 200",
-                details={"ip": ip, "auth_401": int(r["auth_401"]), "ok_200": int(r["ok_200"])},
+                summary=(
+                    f"Possível brute force bem-sucedido de {ip}: "
+                    f"{auth_401}x 401 em /api/auth/ + {int(r['ok_200'])}x 200 de login/sessão"
+                ),
+                details={
+                    "ip": ip,
+                    "auth_401": auth_401,
+                    "ok_200": int(r["ok_200"]),
+                    "login_200": login_200,
+                    "users": n_users,
+                },
                 detected_at_utc=now_iso,
                 mitre_tactic="TA0006 - Credential Access",
                 mitre_technique="T1110.004 - Credential Stuffing",
             )
         )
+
+    # Rule 5: concurrent session — same user, distinct IPs AND distinct device types.
+    # Same-device IP hops (RJ interior/capital, mobile CGNAT) stay silent.
+    if not users_df.empty and "ClientDeviceType" in users_df.columns:
+        for uid, grp in users_df.groupby("user_id"):
+            devices = sorted({str(d) for d in grp["ClientDeviceType"].dropna().astype(str).unique() if str(d)})
+            ips = sorted(grp["ClientIP"].dropna().astype(str).unique().tolist())
+            if len(devices) >= 2 and len(ips) >= 2:
+                asns = sorted({int(a) for a in grp["ClientASN"].dropna().unique()}) if "ClientASN" in grp.columns else []
+                uris = sorted({redact_sensitive_uri(u) for u in grp["ClientRequestURI"].dropna().astype(str).unique()})[:3]
+                alerts.append(
+                    Alert(
+                        rule="CONCURRENT_SESSION_USER",
+                        severity="MEDIUM",
+                        entity=str(uid),
+                        summary=f"Usuário {uid} ativo em {len(devices)} dispositivos e {len(ips)} IPs na mesma janela",
+                        details={
+                            "user_id": str(uid),
+                            "devices": devices,
+                            "ips": ips[:4],
+                            "asns": asns,
+                            "uris": uris,
+                            "hits": int(len(grp)),
+                        },
+                        detected_at_utc=now_iso,
+                        mitre_tactic="TA0001 - Initial Access",
+                        mitre_technique="T1078 - Valid Accounts",
+                    )
+                )
+
+    # Rule 6: distributed stuffing — many IPs, few 401s each, then a successful auth
+    auth_df = allowed[is_auth_route].copy()
+    if not auth_df.empty:
+        group_col = "account_id" if "account_id" in auth_df.columns and auth_df["account_id"].notna().any() else None
+        groups = auth_df.groupby(group_col) if group_col else [(None, auth_df)]
+        for acc_id, grp in groups:
+            fail_ips = grp[grp["EdgeResponseStatus"] == 401]["ClientIP"].dropna().astype(str).unique().tolist()
+            ok_hits = int((grp["EdgeResponseStatus"] == 200).sum())
+            fail_hits = int((grp["EdgeResponseStatus"] == 401).sum())
+            if len(fail_ips) >= 5 and fail_hits >= 20 and ok_hits >= 1:
+                entity = str(acc_id) if acc_id is not None and str(acc_id) not in {"", "None", "nan"} else "distributed"
+                alerts.append(
+                    Alert(
+                        rule="AUTH_STUFFING_DISTRIBUTED",
+                        severity="HIGH",
+                        entity=entity,
+                        summary=(
+                            f"Possível stuffing distribuído ({entity}): {len(fail_ips)} IPs, "
+                            f"{fail_hits}x 401 e {ok_hits}x 200 em /api/auth/*"
+                        ),
+                        details={
+                            "account_id": entity,
+                            "ips": fail_ips[:8],
+                            "auth_401": fail_hits,
+                            "ok_200": ok_hits,
+                            "uris": sorted({redact_sensitive_uri(u) for u in grp["ClientRequestURI"].dropna().astype(str).unique()})[:3],
+                            "hits": int(len(grp)),
+                        },
+                        detected_at_utc=now_iso,
+                        mitre_tactic="TA0006 - Credential Access",
+                        mitre_technique="T1110.004 - Credential Stuffing",
+                    )
+                )
+
+    # Rule 7: authenticated exfiltration / volume spike
+    if "EdgeResponseBytes" in allowed.columns and not users_df.empty:
+        bytes_series = pd.to_numeric(allowed["EdgeResponseBytes"], errors="coerce").fillna(0)
+        allowed = allowed.assign(_bytes=bytes_series)
+        api_mask = allowed["ClientRequestURI"].fillna("").astype(str).str.startswith("/api/")
+        for uid, grp in allowed[allowed["user_id"].notna() & api_mask].groupby("user_id"):
+            total_bytes = int(grp["_bytes"].sum())
+            api_hits = int(len(grp))
+            baseline_daily = None
+            if df_baseline is not None and not df_baseline.empty and "total_requests" in df_baseline.columns:
+                match = df_baseline[df_baseline["user_id"] == uid]
+                if not match.empty and "days_observed" in match.columns:
+                    days = max(int(match.iloc[0]["days_observed"] or 1), 1)
+                    baseline_daily = float(match.iloc[0]["total_requests"] or 0) / days
+            span_ok = True
+            if "EdgeStartTimestamp" in grp.columns:
+                ts = pd.to_datetime(grp["EdgeStartTimestamp"], utc=True, errors="coerce").dropna()
+                if len(ts) >= 2:
+                    span_ok = (ts.max() - ts.min()) <= pd.Timedelta(minutes=45)
+            volume_spike = (
+                span_ok
+                and api_hits >= 500
+                and baseline_daily is not None
+                and api_hits > max(500.0, (baseline_daily / 96.0) * 12.0)
+            )
+            if total_bytes >= 20_000_000 or volume_spike:
+                alerts.append(
+                    Alert(
+                        rule="AUTH_EXFIL_VOLUME",
+                        severity="HIGH",
+                        entity=str(uid),
+                        summary=f"Usuário {uid} gerou volume autenticado anômalo ({total_bytes} bytes, {api_hits} reqs /api/)",
+                        details={
+                            "user_id": str(uid),
+                            "bytes": total_bytes,
+                            "api_hits": api_hits,
+                            "ips": sorted(grp["ClientIP"].dropna().astype(str).unique().tolist())[:4],
+                            "asns": sorted({int(a) for a in grp["ClientASN"].dropna().unique()}) if "ClientASN" in grp.columns else [],
+                            "uris": sorted({redact_sensitive_uri(u) for u in grp["ClientRequestURI"].dropna().astype(str).unique()})[:3],
+                            "hits": api_hits,
+                        },
+                        detected_at_utc=now_iso,
+                        mitre_tactic="TA0010 - Exfiltration",
+                        mitre_technique="T1041 - Exfiltration Over C2 Channel",
+                    )
+                )
 
     return alerts
 
@@ -185,28 +479,38 @@ def filter_dedup_alerts(
     dedup_state: dict[str, float],
     now_ts: float,
     cooldown_seconds: int = 7200,
+    rule_cooldowns: dict[str, int] | None = None,
 ) -> tuple[list[Alert], dict[str, float]]:
-    """Filter out alerts triggered within the cooldown window and prune expired entries."""
-    new_state = {k: v for k, v in dedup_state.items() if (now_ts - v) < cooldown_seconds}
+    """Filter out alerts triggered within their cooldown window and prune expired entries.
+
+    `rule_cooldowns` overrides the default cooldown per rule (defaults to `RULE_COOLDOWN_SECONDS`).
+    """
+    overrides = RULE_COOLDOWN_SECONDS if rule_cooldowns is None else rule_cooldowns
+    retention = max([cooldown_seconds, *overrides.values()])
+    new_state = {k: v for k, v in dedup_state.items() if (now_ts - v) < retention}
     to_send: list[Alert] = []
     for alert in alerts:
         key = alert.dedup_key()
-        if key not in new_state:
+        cooldown = overrides.get(alert.rule, cooldown_seconds)
+        last = new_state.get(key)
+        if last is None or (now_ts - last) >= cooldown:
             to_send.append(alert)
             new_state[key] = now_ts
     return to_send, new_state
 
 
 def format_telegram_message(alert: Alert, intel_info: dict[str, Any] | None = None) -> str:
-    """Format an Alert as clean HTML for Telegram."""
+    """Format an Alert as sanitized HTML for Telegram (redacting sensitive query params & escaping HTML)."""
+    esc = lambda val: html.escape(redact_sensitive_uri(str(val)), quote=True)  # noqa: E731
     badge = "🚨" if alert.severity == "HIGH" else "⚠️"
     lines = [
-        f"{badge} <b>SecOps Alert [{alert.severity}]</b>",
-        f"<b>Regra:</b> <code>{alert.rule}</code>",
-        f"<b>Resumo:</b> {alert.summary}",
+        f"{badge} <b>SecOps Alert [{esc(alert.severity)}]</b>",
+        f"<b>Regra:</b> <code>{esc(alert.rule)}</code>",
+        f"<b>Resumo:</b> {esc(alert.summary)}",
     ]
     for k, v in alert.details.items():
-        lines.append(f"• <b>{k}:</b> <code>{v}</code>")
+        rendered = [redact_sensitive_uri(str(x)) if isinstance(x, str) else x for x in v] if isinstance(v, list) else v
+        lines.append(f"• <b>{esc(k)}:</b> <code>{html.escape(redact_sensitive_uri(str(rendered)), quote=True)}</code>")
     if intel_info:
-        lines.append(f"🔎 <b>CF Intel:</b> <code>{intel_info}</code>")
+        lines.append(f"🔎 <b>CF Intel:</b> <code>{esc(intel_info)}</code>")
     return "\n".join(lines)

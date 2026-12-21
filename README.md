@@ -6,7 +6,7 @@
 [![Cloudflare FinOps](https://img.shields.io/badge/Cloudflare%20Cost-US%24%200.00%2Fmo-brightgreen.svg)](#finops--benchmarks-reais)
 
 > **Observabilidade e Segurança Custo Zero para SaaS na Era da IA.**  
-> Um Lakehouse Medallion + Detection Engineering + Threat Intelligence + Mini-SOAR assistido por IA processando milhões de requisições/mês com **US$ 0,00/mês** na Cloudflare.
+> Um Lakehouse Medallion + Detection Engineering + Threat Intelligence + SOAR assistido por IA processando milhões de requisições/mês com **US$ 0,00/mês** na Cloudflare.
 
 ---
 
@@ -68,8 +68,8 @@ pytest -v
 **O que o modo Demo demonstra automaticamente:**
 - Gera logs `.log.gz` no formato exato do Cloudflare Logpush + logs NestJS + Threat Intel em `./demo_data/`;
 - Executa **Data Quality Checks** (schema, preenchimento de `RayID`, pureza do filtro `eyeball`, frescor dos feeds);
-- **Detecta os 3 ataques reais plantados:** `THREAT_INTEL_ALLOWED_200`, `IMPOSSIBLE_TRAVEL_REGION` (`BR-SP → US-NY`) e `AUTH_BRUTEFORCE_SUCCESS` (`24× 401 → 200`);
-- **Ignora corretamente os falsos positivos calibrados:** scanner benigno lendo `/.well-known/security.txt`, troca de cidade dentro do mesmo estado (`RJ`) e tráfego já bloqueado pelo WAF (`403`).
+- **Detecta os ataques plantados:** `THREAT_INTEL_ALLOWED_200`, `IMPOSSIBLE_TRAVEL_REGION` (`BR-SP → US-NY`), `AUTH_BRUTEFORCE_SUCCESS` (`24× 401 → 200`), `NEW_ASN_FOR_USER`, `NEW_DEVICE_FOR_USER`, `CONCURRENT_SESSION_USER`, `AUTH_STUFFING_DISTRIBUTED` e `AUTH_EXFIL_VOLUME`;
+- **Ignora corretamente os falsos positivos calibrados:** scanner benigno lendo `/.well-known/security.txt`, troca de cidade/IP no mesmo estado e dispositivo (`RJ`), IP da allowlist de infra, NAT de escritório com muitos usuários e logins misturados, e tráfego já bloqueado pelo WAF (`403`).
 
 ---
 
@@ -91,8 +91,8 @@ Valores validados em produção (plano Free da Cloudflare, ~5,5M requisições `
 ## Segurança & Hardening do Próprio Pipeline
 
 - **Zero SQL Injection:** DuckDB configurado com `CREATE SECRET` + validação estrita `^\d{8}$` para partições de data.
-- **Anti-Replay no SOAR:** webhooks do detector assinados com **HMAC-SHA256 + timestamp** (`X-SecOps-Timestamp` + `X-SecOps-Signature`, janela de 5 min).
-- **Guard-Rail Anti-Auto-DoS:** o workflow `secops_ai_soar_workflow.json` bloqueia automaticamente qualquer tentativa de aplicar `managed_challenge` em IPs privados (RFC1918), Tailscale (`100.64.0.0/10`) ou IPs protegidos (`SECOPS_PROTECTED_IPS`).
+- **Anti-Replay no SOAR:** detector e dashboard assinam o corpo bruto com **HMAC-SHA256 + timestamp** (`X-SecOps-Timestamp` + `X-SecOps-Signature`, janela de 5 min). O n8n verifica a assinatura antes de responder HTTP 200. O plugin HTTP do CrowdSec não calcula HMAC por requisição; ele usa um endpoint separado autenticado por bearer token (`CROWDSEC_WEBHOOK_TOKEN`).
+- **Guard-Rail Anti-Auto-DoS:** o workflow `secops_ai_soar_workflow.json` só encaminha `managed_challenge` depois de guard-rail (RFC1918, CGNAT/Tailscale, loopback, IPv6 local, `SECOPS_PROTECTED_IPS`) **e** aprovação humana. O nó Cloudflare permanece `disabled: true` até o rollout.
 - **Anti-OOM em Dias de Pico:** `build_silver_and_gold` processa arquivos em chunks de 250 `.log.gz` gravando direto em disco via `pyarrow.ParquetWriter` (memória constante).
 - **Dual-Stack IPv4 + IPv6:** `CIDRIndex` indexa redes IPv4 (32-bit) e IPv6 (128-bit) em $O(\log M)$ com `bisect`.
 
@@ -106,7 +106,7 @@ Valores validados em produção (plano Free da Cloudflare, ~5,5M requisições `
 - [ADR-0003: Lakehouse Medallion com MinIO + DuckDB](docs/adr/0003-medallion-lakehouse-minio-duckdb.md)
 - [ADR-0004: Correlação cross-source por `RayID` (Cloudflare + Loki) e Threat Intel local](docs/adr/0004-cross-source-rayid-join-loki-threat-intel.md)
 - [ADR-0005: Detecção em baixa latência (15 min), baseline por `userId` e cache de Threat Intel](docs/adr/0005-near-realtime-detection-baseline-and-intel-cache.md)
-- [ADR-0006: Proteção ativa com CrowdSec + Cloudflare Bouncer (`managed_challenge`) e Mini-SOAR no n8n](docs/adr/0006-crowdsec-cloudflare-bouncer-and-n8n-soar.md)
+- [ADR-0006: Proteção ativa com CrowdSec + Cloudflare Bouncer (`managed_challenge`) e SOAR unificado no n8n](docs/adr/0006-crowdsec-cloudflare-bouncer-and-n8n-soar.md)
 - [ADR-0007: Busca binária CIDR (`bisect`), Data Quality Checks e Triagem Assistida por IA](docs/adr/0007-bisect-cidr-data-quality-and-ai-triage.md)
 - [ADR-0008: SOC Copilot Multi-LLM (DeepSeek, OpenAI, OpenRouter, Gemini, Claude), MITRE ATT&CK e Defesa contra Prompt Injection](docs/adr/0008-multi-llm-soc-copilot-mitre-and-prompt-injection-defense.md)
 
@@ -117,6 +117,9 @@ Valores validados em produção (plano Free da Cloudflare, ~5,5M requisições `
 - **Não é um IPS síncrono em milissegundos:** o detector da Fase 2 atua em janelas de 15 minutos; bloqueio instantâneo de L7/DDoS continua sendo papel do WAF + Rate Limiting + CrowdSec.
 - **Não substitui AppSec:** não inspeciona `POST body` nem corrige falhas lógicas de autorização (ex.: IDOR) no backend.
 - **Não substitui SIEM/SOC 24×7 Enterprise:** ideal para **100k a ~25M reqs/mês** (Micro-SaaS, PMEs e startups); operações com compliance regulatório pesado (PCI-DSS / SOC 2 Type II / bilhões de eventos/dia) demandam arquitetura dedicada.
+- **Dependência do Loki para identidade:** se o Loki cair ou truncar, o Silver diário ainda é gravado, o Data Quality falha e o detector marca heartbeat degradado. Regras por `user_id` não disparam sem JOIN.
+- **CrowdSec → n8n:** o plugin HTTP envia headers estáticos; não há HMAC por evento nesse caminho.
+- **Fase 3:** templates CrowdSec/n8n existem no repositório; o roadmap ainda trata a implantação em produção como pendente.
 
 ---
 
@@ -129,15 +132,17 @@ Valores validados em produção (plano Free da Cloudflare, ~5,5M requisições `
 │   ├── cloudflare_secops_phase1.py    # Fase 1: Threat Intel + R2 + Loki -> Bronze/Silver/Gold
 │   ├── cloudflare_secops_phase2_baseline.py # Fase 2A: Baseline comportamental 30d por user_id
 │   └── cloudflare_secops_phase2_detector.py # Fase 2B: Detector incremental 15m + Telegram/SOAR
-├── docs/                              # Arquitetura, dicionário de dados, roadmap e 7 ADRs
+├── docs/                              # Arquitetura, dicionário de dados, roadmap e 8 ADRs
 ├── infra/phase3/
 │   ├── crowdsec/                      # Docker Compose, acquis, whitelists, HTTP plugin n8n
-│   └── n8n/                           # Workflows importáveis (Mini-SOAR & AI-Assisted SOAR)
+│   └── n8n/                           # Workflow SOAR unificado (HMAC, LLM opcional, HITL)
 ├── scripts/run_demo.py                # Gerador sintético + execução local em < 3s
 ├── src/secops_lakehouse/
-│   ├── detection/                     # CIDRIndex O(log M) + regras calibradas Fase 2
-│   ├── pipelines/                     # Pipelines standalone Python/DuckDB
+│   ├── copilot/                       # SOC Copilot read-only (prompt único + DuckDB)
+│   ├── detection/                     # CIDRIndex dual-stack, regras, HMAC, detector 15 min
+│   ├── pipelines/                     # Pipelines compartilhados pelas DAGs e pelo CLI
 │   ├── quality/                       # Data Quality Checks automatizados
+│   ├── storage/                       # Leitor S3/MinIO do dashboard
 │   └── queries/                       # Queries SQL DuckDB prontas
-└── tests/                             # Testes unitários (parsers, CIDR, Data Quality, regras)
+└── tests/                             # Testes unitários e regressões da auditoria
 ```

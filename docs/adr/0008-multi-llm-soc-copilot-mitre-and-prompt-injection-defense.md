@@ -13,7 +13,7 @@ Alertas técnicos isolados exigem tempo de correlação manual pelo analista/des
 ## Decisão
 
 1. **Mapeamento MITRE ATT&CK nas regras de detecção (`src/secops_lakehouse/detection/rules.py`):**
-   - Cada alerta emite `mitre_tactic` e `mitre_technique` (`T1071.001`, `T1078`, `T1078.004`, `T1110.004`).
+   - Cada alerta emite `mitre_tactic` e `mitre_technique`. Regras atuais usam `T1071.001` (C2), `T1190` (Initial Access em FireHOL não-C2), `T1078` (contas válidas) e `T1110.004` (credential stuffing).
 2. **Cliente Multi-LLM leve em Python puro (`src/secops_lakehouse/copilot/llm_client.py`):**
    - Usa apenas `requests` (zero dependência de SDKs proprietários):
      - `openai` → `/v1/chat/completions` (`gpt-4o-mini`)
@@ -22,7 +22,7 @@ Alertas técnicos isolados exigem tempo de correlação manual pelo analista/des
      - `claude` → `https://api.anthropic.com/v1/messages` (`claude-3-5-haiku-latest`, header `x-api-key` + `anthropic-version`)
    - Inclui modo `offline` (heurístico determinístico) para demonstração sem API key.
 3. **SOC Copilot Read-Only com Defesa contra Prompt Injection (`src/secops_lakehouse/copilot/agent.py`):**
-   - **Zero ações destrutivas autônomas:** o agente tem acesso apenas a funções de leitura sobre o DuckDB (`investigate_ip`, `investigate_user`, `run_readonly_sql`).
+   - **Zero ações destrutivas autônomas:** o Copilot é investigativo. Python coleta evidência com `investigate_ip` / `investigate_user` e envia um prompt único ao LLM. Não há tool-calling. `run_readonly_sql` existe como guard de SELECT, sem funções de arquivo/rede, e não é exposto como ferramenta do modelo.
    - **SQL Guard (`validate_readonly_sql`):** permite apenas `SELECT` único, bloqueando DDL/DML (`DROP`, `DELETE`, `COPY`, `ATTACH`, `CREATE`, `SET`, `;`).
    - **Sanitização & Delimitação de Dados Não Confiáveis:** campos controlados pelo atacante (`ClientRequestURI`, `ClientRequestUserAgent`, `ClientRequestReferer`) são truncados, limpos de caracteres de controle e isolados em tags `<untrusted_log_data>` com instrução explícita no system prompt para ignorar qualquer comando embutido nos logs.
 

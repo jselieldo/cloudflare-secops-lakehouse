@@ -1,28 +1,40 @@
-"""Phase 1 (Idea 2c): Build Silver and Gold Parquet tables in MinIO using DuckDB.
+"""Unified Silver & Gold Lakehouse builder (Dual-Stack CIDRIndex + Streaming Parquet + Data Quality).
 
-Reads:
-- Bronze Cloudflare HTTP logs (`secops-bronze/cloudflare_http/<YYYYMMDD>/*.log.gz`)
-- Bronze Loki CRM logs (`secops-bronze/loki_crm/dt=<YYYYMMDD>/*.parquet`, optional)
-- Threat Intel feeds (`secops-threat-intel/latest/iocs_*.parquet`)
+Used by:
+- Airflow Phase-1 daily DAG (`dags/cloudflare_secops_phase1.py`)
+- Standalone CLI (`python -m secops_lakehouse.pipelines.build_silver_gold`)
+- Local 2-minute Demo (`scripts/run_demo.py`)
 
-Writes:
-- Silver: `secops-silver/http_enriched/dt=<YYYYMMDD>/data.parquet`
-- Gold:
-  - `secops-gold/user_ip_daily/dt=<YYYYMMDD>/data.parquet`
-  - `secops-gold/suspicious_allowed_ips/dt=<YYYYMMDD>/data.parquet`
+Eliminates duplicate Silver builders (M1) and replaces IPv4-only SQL `BETWEEN` joins with
+dual-stack (IPv4 + IPv6) `CIDRIndex` binary search in O(log M) (C6, M2).
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
+import io
+import json
+import logging
+import os
 import re
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlparse
+from pathlib import Path
+from typing import Any
 
-import duckdb
+import boto3
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from secops_lakehouse.config import Settings, load_settings
+from secops_lakehouse.detection.cidr_index import CIDRIndex
+from secops_lakehouse.pipelines.extract_loki_crm import normalize_ray_id
+from secops_lakehouse.quality.checks import QUALITY_REPORT_PREFIX, REQUIRED_LOGPUSH_FIELDS, run_quality_checks
 
+log = logging.getLogger(__name__)
 DATE_RE = re.compile(r"^\d{8}$")
 
 
@@ -34,187 +46,404 @@ def validate_date_str(date_str: str) -> str:
     return date_str
 
 
-def _sql_escape(val: str) -> str:
-    return val.replace("'", "''")
+def _ensure_bucket(s3_client: Any, bucket: str) -> None:
+    try:
+        s3_client.head_bucket(Bucket=bucket)
+    except Exception:
+        s3_client.create_bucket(Bucket=bucket)
 
 
-def _configure_duckdb_s3(con: duckdb.DuckDBPyConnection, cfg: Settings) -> None:
-    parsed = urlparse(cfg.minio_endpoint_url)
-    endpoint = _sql_escape(parsed.netloc or parsed.path)
-    use_ssl = "true" if parsed.scheme == "https" else "false"
-    key_id = _sql_escape(cfg.minio_access_key_id)
-    secret = _sql_escape(cfg.minio_secret_access_key)
-    con.execute("INSTALL httpfs; LOAD httpfs;")
-    con.execute(
-        f"""
-        CREATE OR REPLACE SECRET minio_s3 (
-            TYPE S3,
-            KEY_ID '{key_id}',
-            SECRET '{secret}',
-            ENDPOINT '{endpoint}',
-            USE_SSL {use_ssl},
-            URL_STYLE 'path'
-        );
-        """
+def _upload_df_parquet(s3_client: Any, df: pd.DataFrame, bucket: str, key: str) -> None:
+    buf = io.BytesIO()
+    pq.write_table(pa.Table.from_pandas(df, preserve_index=False), buf, compression="zstd")
+    buf.seek(0)
+    s3_client.put_object(Bucket=bucket, Key=key, Body=buf.getvalue())
+
+
+def build_threat_intel_lookup(
+    df_ti_cidr: pd.DataFrame | None,
+    df_ti_ip: pd.DataFrame | None = None,
+) -> tuple[CIDRIndex, dict[str, set[str]]]:
+    """Build dual-stack (IPv4 + IPv6) CIDRIndex + exact IP lookup map."""
+    cidr_index = CIDRIndex.from_dataframe(df_ti_cidr)
+    exact_map: dict[str, set[str]] = {}
+    if df_ti_ip is not None and not df_ti_ip.empty and "ip" in df_ti_ip.columns and "source" in df_ti_ip.columns:
+        exact_map = (
+            df_ti_ip.dropna(subset=["ip", "source"])
+            .groupby("ip")["source"]
+            .apply(lambda s: set(s.astype(str)))
+            .to_dict()
+        )
+    return cidr_index, exact_map
+
+
+def enrich_dataframe_with_threat_intel(
+    df: pd.DataFrame,
+    df_ti_cidr: pd.DataFrame | None,
+    df_ti_ip: pd.DataFrame | None = None,
+    precomputed: tuple[CIDRIndex, dict[str, set[str]]] | None = None,
+    ip_cache: dict[str, str] | None = None,
+) -> pd.DataFrame:
+    """Enrich `ClientIP` (IPv4 and IPv6) with `threat_sources` and `is_threat_intel_match`."""
+    out = df.copy()
+    if out.empty or "ClientIP" not in out.columns:
+        out["threat_sources"] = ""
+        out["is_threat_intel_match"] = False
+        return out
+
+    cidr_index, exact_map = precomputed if precomputed is not None else build_threat_intel_lookup(df_ti_cidr, df_ti_ip)
+    cache = ip_cache if ip_cache is not None else {}
+
+    for ip_str in out["ClientIP"].dropna().astype(str).unique():
+        if ip_str in cache:
+            continue
+        srcs = set(cidr_index.lookup(ip_str))
+        if ip_str in exact_map:
+            srcs.update(exact_map[ip_str])
+        cache[ip_str] = ",".join(sorted(srcs))
+
+    out["threat_sources"] = out["ClientIP"].fillna("").astype(str).map(lambda ip: cache.get(ip, ""))
+    out["is_threat_intel_match"] = out["threat_sources"] != ""
+    return out
+
+
+def enrich_silver_dataframe(
+    df_cf: pd.DataFrame,
+    df_loki: pd.DataFrame | None,
+    df_ti_cidr: pd.DataFrame | None,
+    df_ti_ip: pd.DataFrame | None = None,
+    precomputed_ti: tuple[CIDRIndex, dict[str, set[str]]] | None = None,
+    ip_cache: dict[str, str] | None = None,
+) -> pd.DataFrame:
+    """Join Cloudflare edge events with Loki identities via `RayID` and enrich with dual-stack Threat Intel."""
+    out = df_cf.copy()
+    if out.empty:
+        return out
+
+    out["ray_id_norm"] = out["RayID"].map(lambda r: normalize_ray_id(str(r)) if pd.notna(r) else None)
+    if df_loki is not None and not df_loki.empty and "ray_id" in df_loki.columns:
+        loki_cols = [c for c in ["ray_id", "user_id", "account_id", "app_route", "route"] if c in df_loki.columns]
+        loki_sub = df_loki[loki_cols].drop_duplicates(subset=["ray_id"]).copy()
+        if "app_route" not in loki_sub.columns and "route" in loki_sub.columns:
+            loki_sub = loki_sub.rename(columns={"route": "app_route"})
+        elif "route" in loki_sub.columns and "app_route" in loki_sub.columns:
+            loki_sub = loki_sub.drop(columns=["route"])
+        out = out.merge(loki_sub, left_on="ray_id_norm", right_on="ray_id", how="left").drop(
+            columns=["ray_id"], errors="ignore"
+        )
+    else:
+        out["user_id"] = None
+        out["account_id"] = None
+        out["app_route"] = None
+
+    return enrich_dataframe_with_threat_intel(
+        out,
+        df_ti_cidr=df_ti_cidr,
+        df_ti_ip=df_ti_ip,
+        precomputed=precomputed_ti,
+        ip_cache=ip_cache,
     )
 
 
-def build(date_str: str, settings: Settings | None = None) -> dict[str, int]:
+def build_gold_user_ip_daily(df_silver: pd.DataFrame, date_str: str) -> pd.DataFrame:
+    """Aggregate daily behavioral profile per authenticated `(user_id, account_id)` on allowed traffic."""
+    if df_silver.empty or "user_id" not in df_silver.columns:
+        return pd.DataFrame()
+    sec_col = df_silver["SecurityAction"].fillna("") if "SecurityAction" in df_silver.columns else ""
+    df_users = df_silver[(sec_col == "") & (df_silver["user_id"].notna())]
+    if df_users.empty:
+        return pd.DataFrame()
+
+    gold_users = (
+        df_users.groupby(["user_id", "account_id"], dropna=False)
+        .agg(
+            total_requests=("RayID", "count"),
+            distinct_ips=("ClientIP", "nunique"),
+            distinct_asns=("ClientASN", "nunique"),
+            distinct_regions=("ClientRegionCode", "nunique"),
+            distinct_cities=("ClientCity", "nunique"),
+            distinct_devices=("ClientDeviceType", "nunique") if "ClientDeviceType" in df_users.columns else ("RayID", "count"),
+            threat_intel_hits=("is_threat_intel_match", "sum"),
+        )
+        .reset_index()
+    )
+    gold_users.insert(0, "dt", date_str)
+    return gold_users
+
+
+def build_gold_suspicious_allowed_ips(df_silver: pd.DataFrame, date_str: str) -> pd.DataFrame:
+    """Aggregate allowed IPs matching Threat Intel, auth brute-force thresholds, or multi-account access."""
+    if df_silver.empty:
+        return pd.DataFrame()
+    sec_col = df_silver["SecurityAction"].fillna("") if "SecurityAction" in df_silver.columns else ""
+    df_allowed = df_silver[sec_col == ""]
+    if df_allowed.empty:
+        return pd.DataFrame()
+
+    uri_col = df_allowed["ClientRequestURI"].fillna("") if "ClientRequestURI" in df_allowed.columns else ""
+    df_gold_src = df_allowed[uri_col != "/.well-known/security.txt"].copy()
+    if df_gold_src.empty:
+        return pd.DataFrame()
+
+    df_gold_src["is_200"] = (df_gold_src["EdgeResponseStatus"] == 200).astype(int)
+    df_gold_src["is_200_auth"] = (
+        (df_gold_src["EdgeResponseStatus"] == 200)
+        & (df_gold_src["ClientRequestURI"].fillna("").str.startswith("/api/auth/"))
+    ).astype(int)
+    df_gold_src["is_401"] = (df_gold_src["EdgeResponseStatus"] == 401).astype(int)
+    df_gold_src["is_401_auth"] = (
+        (df_gold_src["EdgeResponseStatus"] == 401)
+        & (df_gold_src["ClientRequestURI"].fillna("").str.startswith("/api/auth/"))
+    ).astype(int)
+    df_gold_src["is_403"] = (df_gold_src["EdgeResponseStatus"] == 403).astype(int)
+
+    group_cols = [c for c in ["ClientIP", "ClientASN", "ClientCountry", "ClientRegionCode", "ClientCity"] if c in df_gold_src.columns]
+    gold_ips = (
+        df_gold_src.groupby(group_cols, dropna=False)
+        .agg(
+            threat_sources=("threat_sources", "max"),
+            total_requests=("RayID", "count"),
+            status_200=("is_200", "sum"),
+            status_200_auth=("is_200_auth", "sum"),
+            status_401=("is_401", "sum"),
+            status_401_auth=("is_401_auth", "sum"),
+            status_403=("is_403", "sum"),
+            distinct_users=("user_id", "nunique"),
+        )
+        .reset_index()
+    )
+    gold_suspicious = gold_ips[
+        (gold_ips["threat_sources"] != "")
+        | ((gold_ips["status_401_auth"] >= 20) & (gold_ips["status_200_auth"] >= 1))
+        | ((gold_ips["status_401"] >= 30) & (gold_ips["status_200"] >= 1))
+        | (gold_ips["distinct_users"] >= 3)
+    ].copy()
+    if gold_suspicious.empty:
+        return pd.DataFrame()
+    gold_suspicious.insert(0, "dt", date_str)
+    return gold_suspicious
+
+
+def build_silver_and_gold_in_s3(
+    s3_client: Any,
+    date_str: str,
+    bucket_bronze: str = "secops-bronze",
+    bucket_silver: str = "secops-silver",
+    bucket_gold: str = "secops-gold",
+    bucket_threat_intel: str = "secops-threat-intel",
+    chunk_files: int = 250,
+    max_workers: int = 16,
+    loki_available: bool = True,
+    loki_truncated: bool = False,
+    enforce_dq: bool = False,
+) -> dict[str, Any]:
+    """Stream Bronze `.log.gz` in chunks to Silver Parquet, compute Gold tables, and persist Data Quality."""
+    date_str = validate_date_str(date_str)
+    _ensure_bucket(s3_client, bucket_silver)
+    _ensure_bucket(s3_client, bucket_gold)
+
+    df_loki: pd.DataFrame | None = None
+    try:
+        loki_obj = s3_client.get_object(Bucket=bucket_bronze, Key=f"loki_crm/dt={date_str}/part-000.parquet")
+        df_loki = pd.read_parquet(io.BytesIO(loki_obj["Body"].read()))
+    except Exception:
+        df_loki = None
+
+    ti_ip_obj = s3_client.get_object(Bucket=bucket_threat_intel, Key="latest/iocs_ip.parquet")
+    ti_cidr_obj = s3_client.get_object(Bucket=bucket_threat_intel, Key="latest/iocs_cidr.parquet")
+    df_ti_ip = pd.read_parquet(io.BytesIO(ti_ip_obj["Body"].read()))
+    df_ti_cidr = pd.read_parquet(io.BytesIO(ti_cidr_obj["Body"].read()))
+
+    precomputed_ti = build_threat_intel_lookup(df_ti_cidr, df_ti_ip)
+    ip_cache: dict[str, str] = {}
+
+    prefix = f"cloudflare_http/{date_str}/"
+    bronze_keys: list[str] = []
+    for page in s3_client.get_paginator("list_objects_v2").paginate(Bucket=bucket_bronze, Prefix=prefix):
+        for obj in page.get("Contents", []):
+            if obj["Key"].endswith(".log.gz"):
+                bronze_keys.append(obj["Key"])
+    bronze_keys.sort()
+
+    if not bronze_keys:
+        dq_empty = run_quality_checks(
+            pd.DataFrame(),
+            df_ti_cidr=df_ti_cidr,
+            loki_available=loki_available,
+            loki_truncated=loki_truncated,
+            require_loki_join=True,
+        )
+        dq_payload = {"date": date_str, **dq_empty.to_dict()}
+        s3_client.put_object(
+            Bucket=bucket_gold,
+            Key=f"{QUALITY_REPORT_PREFIX}/dt={date_str}.json",
+            Body=json.dumps(dq_payload, indent=2, ensure_ascii=False).encode("utf-8"),
+        )
+        if enforce_dq and not dq_empty.passed:
+            raise RuntimeError(f"Data Quality checks failed for {date_str}: no Bronze files found")
+        return {"date": date_str, "silver_rows": 0, "dq_passed": dq_empty.passed, "dq_report": dq_payload}
+
+    def _read_gz(key: str) -> list[dict[str, Any]]:
+        raw_gz = s3_client.get_object(Bucket=bucket_bronze, Key=key)["Body"].read()
+        out_recs: list[dict[str, Any]] = []
+        with gzip.GzipFile(fileobj=io.BytesIO(raw_gz)) as gz:
+            for line in gz:
+                line = line.strip()
+                if line:
+                    out_recs.append(json.loads(line))
+        return out_recs
+
+    keep_cols = sorted(
+        REQUIRED_LOGPUSH_FIELDS
+        | {
+            "ClientCity",
+            "ClientDeviceType",
+            "EdgeResponseBytes",
+            "user_id",
+            "account_id",
+            "threat_sources",
+            "is_threat_intel_match",
+        }
+    )
+    compact_chunks: list[pd.DataFrame] = []
+
+    with tempfile.TemporaryDirectory() as tmp:
+        silver_local = Path(tmp) / "silver.parquet"
+        writer: pq.ParquetWriter | None = None
+        target_schema: pa.Schema | None = None
+
+        for i in range(0, len(bronze_keys), chunk_files):
+            chunk_keys = bronze_keys[i : i + chunk_files]
+            chunk_recs: list[dict[str, Any]] = []
+            workers = min(max_workers, max(1, len(chunk_keys)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for batch in pool.map(_read_gz, chunk_keys):
+                    chunk_recs.extend(batch)
+            if not chunk_recs:
+                continue
+
+            df_chunk = enrich_silver_dataframe(
+                pd.DataFrame(chunk_recs),
+                df_loki=df_loki,
+                df_ti_cidr=df_ti_cidr,
+                df_ti_ip=df_ti_ip,
+                precomputed_ti=precomputed_ti,
+                ip_cache=ip_cache,
+            )
+
+            tbl = pa.Table.from_pandas(df_chunk, preserve_index=False)
+            if writer is None:
+                target_schema = tbl.schema
+                writer = pq.ParquetWriter(silver_local, target_schema, compression="zstd")
+            else:
+                assert target_schema is not None
+                tbl = tbl.cast(target_schema, safe=False)
+            writer.write_table(tbl)
+
+            present_cols = [c for c in keep_cols if c in df_chunk.columns]
+            compact_chunks.append(df_chunk[present_cols].copy())
+
+        if writer is not None:
+            writer.close()
+            s3_client.upload_file(str(silver_local), bucket_silver, f"http_enriched/dt={date_str}/data.parquet")
+
+    df_compact = pd.concat(compact_chunks, ignore_index=True) if compact_chunks else pd.DataFrame()
+
+    # Persist Gold analytical tables even if Loki was down (per D2)
+    gold_users = build_gold_user_ip_daily(df_compact, date_str)
+    if not gold_users.empty:
+        _upload_df_parquet(s3_client, gold_users, bucket_gold, f"user_ip_daily/dt={date_str}/data.parquet")
+
+    gold_suspicious = build_gold_suspicious_allowed_ips(df_compact, date_str)
+    if not gold_suspicious.empty:
+        _upload_df_parquet(s3_client, gold_suspicious, bucket_gold, f"suspicious_allowed_ips/dt={date_str}/data.parquet")
+
+    # Unified Data Quality check (fails when Loki unavailable/truncated, stale TI feed, or schema/eyeball issue)
+    prior_join_rates: list[float] = []
+    try:
+        paginator = s3_client.get_paginator("list_objects_v2")
+        report_keys: list[str] = []
+        for page in paginator.paginate(Bucket=bucket_gold, Prefix=f"{QUALITY_REPORT_PREFIX}/"):
+            for obj in page.get("Contents", []):
+                if obj["Key"].endswith(".json") and f"dt={date_str}.json" not in obj["Key"]:
+                    report_keys.append(obj["Key"])
+        for key in sorted(report_keys)[-7:]:
+            payload = json.loads(s3_client.get_object(Bucket=bucket_gold, Key=key)["Body"].read())
+            for check in payload.get("checks") or []:
+                if check.get("name") == "loki_user_join_rate" and check.get("metric") is not None:
+                    prior_join_rates.append(float(check["metric"]))
+            if payload.get("loki_join_rate") is not None:
+                prior_join_rates.append(float(payload["loki_join_rate"]))
+    except Exception:
+        prior_join_rates = []
+
+    drift_flag = os.getenv("SECOPS_JOIN_DRIFT_ENFORCE", "").strip().lower()
+    if drift_flag in {"0", "false", "no"}:
+        join_drift_enforce = False
+    elif drift_flag in {"1", "true", "yes"}:
+        join_drift_enforce = True
+    else:
+        join_drift_enforce = len(prior_join_rates) >= 7
+
+    dq_report = run_quality_checks(
+        df_compact,
+        df_ti_cidr=df_ti_cidr,
+        loki_available=loki_available,
+        loki_truncated=loki_truncated,
+        require_loki_join=True,
+        prior_join_rates=prior_join_rates,
+        join_drift_enforce=join_drift_enforce,
+    )
+    dq_payload = {"date": date_str, **dq_report.to_dict()}
+    s3_client.put_object(
+        Bucket=bucket_gold,
+        Key=f"{QUALITY_REPORT_PREFIX}/dt={date_str}.json",
+        Body=json.dumps(dq_payload, indent=2, ensure_ascii=False).encode("utf-8"),
+    )
+    log.info("Data Quality Report (%s): passed=%s", date_str, dq_report.passed)
+
+    if enforce_dq and not dq_report.passed:
+        failed_names = [c.name for c in dq_report.checks if not c.passed]
+        raise RuntimeError(f"Data Quality checks failed for {date_str}: {failed_names}")
+
+    return {
+        "date": date_str,
+        "silver_rows": len(df_compact),
+        "users_matched": int(df_compact["user_id"].notna().sum()) if "user_id" in df_compact.columns else 0,
+        "threat_matches": int(df_compact["is_threat_intel_match"].sum()) if "is_threat_intel_match" in df_compact.columns else 0,
+        "dq_passed": dq_report.passed,
+        "failed_checks": [c.name for c in dq_report.checks if not c.passed],
+        "loki_join_rate": round(
+            float(df_compact["user_id"].notna().mean()) if "user_id" in df_compact.columns and len(df_compact) else 0.0,
+            4,
+        ),
+        "loki_available": loki_available,
+        "loki_truncated": loki_truncated,
+    }
+
+
+def build(date_str: str, settings: Settings | None = None, enforce_dq: bool = True) -> dict[str, Any]:
     date_str = validate_date_str(date_str)
     cfg = settings or load_settings()
-    con = duckdb.connect()
-    _configure_duckdb_s3(con, cfg)
-
-    cf_glob = f"s3://{cfg.minio_bucket_bronze}/cloudflare_http/{date_str}/*.log.gz"
-    loki_glob = f"s3://{cfg.minio_bucket_bronze}/loki_crm/dt={date_str}/*.parquet"
-    ti_ip = f"s3://{cfg.minio_bucket_threat_intel}/latest/iocs_ip.parquet"
-    ti_cidr = f"s3://{cfg.minio_bucket_threat_intel}/latest/iocs_cidr.parquet"
-
-    # Load Bronze Cloudflare logs
-    con.execute(
-        f"""
-        CREATE OR REPLACE TEMP VIEW cf_raw AS
-        SELECT
-            *,
-            LOWER(RayID) AS ray_id_norm,
-            CASE
-                WHEN regexp_matches(ClientIP, '^([0-9]{{1,3}}\\.){{3}}[0-9]{{1,3}}$') THEN
-                    (CAST(split_part(ClientIP, '.', 1) AS BIGINT) << 24) +
-                    (CAST(split_part(ClientIP, '.', 2) AS BIGINT) << 16) +
-                    (CAST(split_part(ClientIP, '.', 3) AS BIGINT) << 8) +
-                    CAST(split_part(ClientIP, '.', 4) AS BIGINT)
-                ELSE NULL
-            END AS client_ip_int
-        FROM read_json_auto('{cf_glob}', format='newline_delimited', ignore_errors=true);
-        """
+    s3 = boto3.client(
+        "s3",
+        endpoint_url=cfg.minio_endpoint_url,
+        aws_access_key_id=cfg.minio_access_key_id,
+        aws_secret_access_key=cfg.minio_secret_access_key,
     )
-
-    # Optional Loki CRM view (gracefully empty if not extracted yet)
-    try:
-        con.execute(f"CREATE OR REPLACE TEMP VIEW loki_crm AS SELECT * FROM read_parquet('{loki_glob}');")
-    except duckdb.IOException:
-        con.execute(
-            """
-            CREATE OR REPLACE TEMP VIEW loki_crm AS
-            SELECT
-                CAST(NULL AS VARCHAR) AS ray_id,
-                CAST(NULL AS VARCHAR) AS user_id,
-                CAST(NULL AS VARCHAR) AS account_id,
-                CAST(NULL AS VARCHAR) AS route
-            WHERE 1 = 0;
-            """
-        )
-
-    # Load Threat Intel views
-    con.execute(f"CREATE OR REPLACE TEMP VIEW ti_ip AS SELECT * FROM read_parquet('{ti_ip}');")
-    con.execute(f"CREATE OR REPLACE TEMP VIEW ti_cidr AS SELECT * FROM read_parquet('{ti_cidr}');")
-
-    # Build Silver enriched table
-    con.execute(
-        """
-        CREATE OR REPLACE TEMP TABLE silver_enriched AS
-        WITH ti_matches AS (
-            SELECT DISTINCT
-                c.ray_id_norm,
-                COALESCE(i.source, r.source) AS threat_source
-            FROM cf_raw c
-            LEFT JOIN ti_ip i ON c.ClientIP = i.ip
-            LEFT JOIN ti_cidr r
-                ON c.client_ip_int IS NOT NULL
-                AND c.client_ip_int BETWEEN r.ip_start_int AND r.ip_end_int
-            WHERE i.source IS NOT NULL OR r.source IS NOT NULL
-        ),
-        ti_agg AS (
-            SELECT
-                ray_id_norm,
-                TRUE AS is_threat_intel_match,
-                string_agg(DISTINCT threat_source, ',') AS threat_sources
-            FROM ti_matches
-            GROUP BY ray_id_norm
-        )
-        SELECT
-            c.*,
-            l.user_id,
-            l.account_id,
-            l.route AS app_route,
-            COALESCE(t.is_threat_intel_match, FALSE) AS is_threat_intel_match,
-            COALESCE(t.threat_sources, '') AS threat_sources
-        FROM cf_raw c
-        LEFT JOIN loki_crm l ON c.ray_id_norm = l.ray_id
-        LEFT JOIN ti_agg t ON c.ray_id_norm = t.ray_id_norm;
-        """
+    return build_silver_and_gold_in_s3(
+        s3_client=s3,
+        date_str=date_str,
+        bucket_bronze=cfg.minio_bucket_bronze,
+        bucket_silver=cfg.minio_bucket_silver,
+        bucket_gold=cfg.minio_bucket_gold,
+        bucket_threat_intel=cfg.minio_bucket_threat_intel,
+        enforce_dq=enforce_dq,
     )
-
-    silver_out = f"s3://{cfg.minio_bucket_silver}/http_enriched/dt={date_str}/data.parquet"
-    con.execute(f"COPY silver_enriched TO '{silver_out}' (FORMAT PARQUET, COMPRESSION ZSTD);")
-
-    # Gold 1: user_ip_daily (detect multiple IPs / regions / cities / ASNs per userId)
-    gold_user_ip = f"s3://{cfg.minio_bucket_gold}/user_ip_daily/dt={date_str}/data.parquet"
-    con.execute(
-        f"""
-        COPY (
-            SELECT
-                '{date_str}' AS dt,
-                user_id,
-                account_id,
-                COUNT(*) AS total_requests,
-                COUNT(DISTINCT ClientIP) AS distinct_ips,
-                COUNT(DISTINCT ClientASN) AS distinct_asns,
-                COUNT(DISTINCT ClientRegionCode) AS distinct_regions,
-                COUNT(DISTINCT ClientCity) AS distinct_cities,
-                COUNT(DISTINCT ClientDeviceType) AS distinct_devices,
-                SUM(CASE WHEN is_threat_intel_match THEN 1 ELSE 0 END) AS threat_intel_hits,
-                list(DISTINCT ClientIP) AS ips,
-                list(DISTINCT ClientRegionCode) AS regions,
-                list(DISTINCT ClientCity) AS cities
-            FROM silver_enriched
-            WHERE user_id IS NOT NULL
-              AND (SecurityAction IS NULL OR SecurityAction = '')
-            GROUP BY user_id, account_id
-        ) TO '{gold_user_ip}' (FORMAT PARQUET, COMPRESSION ZSTD);
-        """
-    )
-
-    # Gold 2: suspicious_allowed_ips (ignores /.well-known/security.txt and calibrates 401->200)
-    gold_suspicious = f"s3://{cfg.minio_bucket_gold}/suspicious_allowed_ips/dt={date_str}/data.parquet"
-    con.execute(
-        f"""
-        COPY (
-            SELECT
-                '{date_str}' AS dt,
-                ClientIP,
-                ClientASN,
-                ClientCountry,
-                ClientRegionCode,
-                ClientCity,
-                ClientIPClass,
-                MAX(threat_sources) AS threat_sources,
-                COUNT(*) AS total_requests,
-                SUM(CASE WHEN EdgeResponseStatus = 200 THEN 1 ELSE 0 END) AS status_200,
-                SUM(CASE WHEN EdgeResponseStatus = 401 THEN 1 ELSE 0 END) AS status_401,
-                SUM(CASE WHEN EdgeResponseStatus = 401 AND ClientRequestURI LIKE '/api/auth/%' THEN 1 ELSE 0 END) AS status_401_auth,
-                SUM(CASE WHEN EdgeResponseStatus = 403 THEN 1 ELSE 0 END) AS status_403,
-                COUNT(DISTINCT user_id) AS distinct_users
-            FROM silver_enriched
-            WHERE (SecurityAction IS NULL OR SecurityAction = '')
-              AND COALESCE(ClientRequestURI, '') <> '/.well-known/security.txt'
-            GROUP BY ClientIP, ClientASN, ClientCountry, ClientRegionCode, ClientCity, ClientIPClass
-            HAVING MAX(CAST(is_threat_intel_match AS INT)) = 1
-                OR (SUM(CASE WHEN EdgeResponseStatus = 401 AND ClientRequestURI LIKE '/api/auth/%' THEN 1 ELSE 0 END) >= 20
-                    AND SUM(CASE WHEN EdgeResponseStatus = 200 THEN 1 ELSE 0 END) >= 1)
-                OR (SUM(CASE WHEN EdgeResponseStatus = 401 THEN 1 ELSE 0 END) >= 30
-                    AND SUM(CASE WHEN EdgeResponseStatus = 200 THEN 1 ELSE 0 END) >= 1)
-                OR COUNT(DISTINCT user_id) >= 3
-        ) TO '{gold_suspicious}' (FORMAT PARQUET, COMPRESSION ZSTD);
-        """
-    )
-
-    silver_count = con.execute("SELECT COUNT(*) FROM silver_enriched;").fetchone()[0]
-    return {"silver_rows": int(silver_count)}
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build Silver and Gold Parquet tables in MinIO via DuckDB.")
+    parser = argparse.ArgumentParser(description="Build Silver and Gold Parquet tables in MinIO.")
     default_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y%m%d")
     parser.add_argument("--date", default=default_date, help="UTC date in YYYYMMDD format (default: yesterday)")
     args = parser.parse_args()

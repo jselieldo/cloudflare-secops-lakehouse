@@ -26,8 +26,14 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from secops_lakehouse.detection.cidr_index import CIDRIndex, ipv4_to_int  # noqa: E402
 from secops_lakehouse.detection.rules import evaluate_window, format_telegram_message  # noqa: E402
+from secops_lakehouse.ops.cases import phase3_observation_report, upsert_open_cases  # noqa: E402
+from secops_lakehouse.pipelines.build_silver_gold import (  # noqa: E402
+    build_gold_suspicious_allowed_ips,
+    build_gold_user_ip_daily,
+    enrich_silver_dataframe,
+)
+from secops_lakehouse.pipelines.ingest_threat_intel import parse_netset_lines  # noqa: E402
 from secops_lakehouse.quality.checks import run_quality_checks  # noqa: E402
 
 DEMO_DIR = ROOT / "demo_data"
@@ -53,6 +59,7 @@ def _event(
     host: str = "app.example.com",
     bytes_sent: int = 2400,
     ttfb_ms: int = 45,
+    device: str = "desktop",
 ) -> dict:
     return {
         "EdgeStartTimestamp": ts.isoformat().replace("+00:00", "Z"),
@@ -66,7 +73,7 @@ def _event(
         "ClientCity": city,
         "ClientASN": asn,
         "ClientSrcPort": random.randint(20000, 65000),
-        "ClientDeviceType": "desktop",
+        "ClientDeviceType": device,
         "ClientRequestMethod": method,
         "ClientRequestHost": host,
         "ClientRequestURI": uri,
@@ -108,12 +115,12 @@ def generate_and_run() -> None:
 
     # 1. Normal Brazilian SaaS traffic (6 legitimate users)
     normal_users = [
-        ("usr-comercial-01", "acc-01", "177.47.135.10", 52993, "br", "RJ", "Campos dos Goytacazes"),
-        ("usr-comercial-02", "acc-01", "177.47.135.11", 52993, "br", "SP", "Sao Paulo"),
-        ("usr-financeiro-01", "acc-01", "189.10.20.30", 28573, "br", "MG", "Belo Horizonte"),
-        ("usr-financeiro-02", "acc-02", "189.10.20.44", 28573, "br", "SP", "Campinas"),
-        ("usr-suporte-01", "acc-02", "168.121.109.10", 262492, "br", "PA", "Belem"),
-        ("usr-admin-01", "acc-01", "200.147.35.12", 26599, "br", "PR", "Curitiba"),
+        ("usr-comercial-01", "acc-01", "203.0.113.20", 52993, "br", "RJ", "Campos dos Goytacazes"),
+        ("usr-comercial-02", "acc-01", "203.0.113.21", 52993, "br", "SP", "Sao Paulo"),
+        ("usr-financeiro-01", "acc-01", "203.0.113.30", 28573, "br", "MG", "Belo Horizonte"),
+        ("usr-financeiro-02", "acc-02", "203.0.113.44", 28573, "br", "SP", "Campinas"),
+        ("usr-suporte-01", "acc-02", "203.0.113.10", 262492, "br", "PA", "Belem"),
+        ("usr-admin-01", "acc-01", "203.0.113.12", 26599, "br", "PR", "Curitiba"),
     ]
     normal_routes = [
         ("/api/auth/session", "GET", 200),
@@ -135,7 +142,7 @@ def generate_and_run() -> None:
     for _ in range(10):
         rid = _ray()
         cf_events.append(
-            _event(now - timedelta(minutes=8), rid, "2804:388:5003::1", 22085, "br", "RJ", "Rio de Janeiro", "/api/sales")
+            _event(now - timedelta(minutes=8), rid, "2001:db8:388:5003::1", 22085, "br", "RJ", "Rio de Janeiro", "/api/sales")
         )
         loki_rows.append({"ray_id": rid, "user_id": "usr-comercial-01", "account_id": "acc-01", "app_route": "/api/sales"})
 
@@ -174,7 +181,7 @@ def generate_and_run() -> None:
             )
         )
 
-    # 3. PLANTED REAL ATTACK SCENARIOS (Phase 2 rules MUST catch all 3!)
+    # 3. PLANTED REAL ATTACK SCENARIOS (Phase 2 rules MUST catch the calibrated set)
     # 3a. Threat Intel C2 IP getting 200 OK on /api/sales (exfiltration)
     for _ in range(12):
         rid = _ray()
@@ -235,6 +242,102 @@ def generate_and_run() -> None:
         )
     )
 
+    # 3d. Allowlisted infra IP in Threat Intel CIDR must NOT alert
+    cf_events.append(
+        _event(
+            now - timedelta(minutes=4),
+            _ray(),
+            "198.51.100.10",
+            16509,
+            "us",
+            "VA",
+            "Ashburn",
+            "/api/sales",
+            status=200,
+        )
+    )
+
+    # 3e. Concurrent session: same user, desktop + mobile, distinct IPs, same region
+    for ip, device in (("203.0.113.61", "desktop"), ("203.0.113.62", "mobile")):
+        rid = _ray()
+        cf_events.append(
+            _event(now - timedelta(minutes=2), rid, ip, 28573, "br", "SP", "Campinas", "/api/sales", device=device)
+        )
+        loki_rows.append({"ray_id": rid, "user_id": "usr-ops-01", "account_id": "acc-02", "app_route": "/api/sales"})
+
+    # 3f. Distributed stuffing across 5 IPs, then a successful auth on the same account
+    stuff_ips = ["203.0.113.71", "203.0.113.72", "203.0.113.73", "203.0.113.74", "203.0.113.75"]
+    for idx, ip in enumerate(stuff_ips):
+        for n in range(4):
+            rid = _ray()
+            cf_events.append(
+                _event(
+                    now - timedelta(minutes=7, seconds=idx * 10 + n),
+                    rid,
+                    ip,
+                    24940,
+                    "de",
+                    "BY",
+                    "Falkenstein",
+                    "/api/auth/callback/credentials",
+                    status=401,
+                    method="POST",
+                )
+            )
+            loki_rows.append(
+                {"ray_id": rid, "user_id": "usr-stuff-01", "account_id": "acc-03", "app_route": "/api/auth/callback/credentials"}
+            )
+    rid = _ray()
+    cf_events.append(
+        _event(now - timedelta(minutes=6), rid, "203.0.113.71", 24940, "de", "BY", "Falkenstein", "/api/auth/session", status=200)
+    )
+    loki_rows.append({"ray_id": rid, "user_id": "usr-stuff-01", "account_id": "acc-03", "app_route": "/api/auth/session"})
+
+    # 3g. Authenticated exfiltration volume
+    for _ in range(90):
+        rid = _ray()
+        cf_events.append(
+            _event(
+                now - timedelta(minutes=3),
+                rid,
+                "203.0.113.30",
+                28573,
+                "br",
+                "MG",
+                "Belo Horizonte",
+                "/api/sales?preset=export&limit=5000",
+                status=200,
+                bytes_sent=260000,
+            )
+        )
+        loki_rows.append(
+            {"ray_id": rid, "user_id": "usr-financeiro-01", "account_id": "acc-01", "app_route": "/api/sales"}
+        )
+
+    # 3h. Mature-baseline novelty: new ASN and new device, staying in known region
+    rid = _ray()
+    cf_events.append(
+        _event(now - timedelta(minutes=2), rid, "203.0.113.90", 64501, "br", "PR", "Curitiba", "/api/sales")
+    )
+    loki_rows.append({"ray_id": rid, "user_id": "usr-admin-01", "account_id": "acc-01", "app_route": "/api/sales"})
+    rid = _ray()
+    cf_events.append(
+        _event(
+            now - timedelta(minutes=2),
+            rid,
+            "203.0.113.10",
+            262492,
+            "br",
+            "PA",
+            "Belem",
+            "/api/notifications/unread",
+            device="mobile",
+        )
+    )
+    loki_rows.append(
+        {"ray_id": rid, "user_id": "usr-suporte-01", "account_id": "acc-02", "app_route": "/api/notifications/unread"}
+    )
+
     # Write Bronze .log.gz (exact Cloudflare Logpush format)
     gz_path = DEMO_DIR / "bronze/cloudflare_http" / f"{date_str}_demo_batch.log.gz"
     with gzip.open(gz_path, "wt", encoding="utf-8") as f:
@@ -245,63 +348,82 @@ def generate_and_run() -> None:
     df_loki = pd.DataFrame(loki_rows).drop_duplicates(subset=["ray_id"])
     df_loki.to_parquet(DEMO_DIR / "bronze/loki_crm" / f"dt={date_str}.parquet", index=False)
 
-    # Write Synthetic Threat Intel Parquet (CIDRs + exact IPs)
+    # Write Synthetic Threat Intel Parquet via shared dual-stack parser
     ingested_iso = now.isoformat()
-    df_ti_cidr = pd.DataFrame(
-        [
-            {
-                "cidr": "192.0.2.0/24",
-                "ip_start_int": ipv4_to_int("192.0.2.0"),
-                "ip_end_int": ipv4_to_int("192.0.2.255"),
-                "source": "firehol_level2",
-                "ingested_at_utc": ingested_iso,
-            },
-            {
-                "cidr": "198.51.100.0/24",
-                "ip_start_int": ipv4_to_int("198.51.100.0"),
-                "ip_end_int": ipv4_to_int("198.51.100.255"),
-                "source": "feodo_tracker",
-                "ingested_at_utc": ingested_iso,
-            },
-        ]
+    cidr_records = (
+        parse_netset_lines(["192.0.2.0/24"], source="firehol_level2", ingested_at=ingested_iso)
+        + parse_netset_lines(["198.51.100.0/24"], source="feodo_tracker", ingested_at=ingested_iso)
+        + parse_netset_lines(["2001:db8:bad::/48"], source="firehol_v6", ingested_at=ingested_iso)
     )
+    df_ti_cidr = pd.DataFrame(cidr_records)
     df_ti_cidr.to_parquet(DEMO_DIR / "threat_intel/iocs_cidr.parquet", index=False)
 
-    # Build Silver with O(log M) CIDRIndex
-    df_cf = pd.DataFrame(cf_events)
-    df_cf["ray_id_norm"] = df_cf["RayID"].str.lower()
-    df_silver = df_cf.merge(df_loki, left_on="ray_id_norm", right_on="ray_id", how="left").drop(columns=["ray_id"])
-
-    cidr_index = CIDRIndex.from_dataframe(df_ti_cidr)
-    ip_map = {ip: ",".join(sorted(cidr_index.lookup(ip))) for ip in df_silver["ClientIP"].dropna().unique()}
-    df_silver["threat_sources"] = df_silver["ClientIP"].map(ip_map).fillna("")
-    df_silver["is_threat_intel_match"] = df_silver["threat_sources"] != ""
+    # Build Silver & Gold using the exact shared package pipeline functions
+    df_silver = enrich_silver_dataframe(pd.DataFrame(cf_events), df_loki=df_loki, df_ti_cidr=df_ti_cidr)
     df_silver.to_parquet(DEMO_DIR / "silver/http_enriched.parquet", index=False)
 
-    # Build Gold: user_ip_daily
-    allowed = df_silver[df_silver["SecurityAction"].fillna("") == ""].copy()
-    gold_users = (
-        allowed[allowed["user_id"].notna()]
-        .groupby(["user_id", "account_id"], dropna=False)
-        .agg(
-            total_requests=("RayID", "count"),
-            distinct_ips=("ClientIP", "nunique"),
-            distinct_asns=("ClientASN", "nunique"),
-            distinct_regions=("ClientRegionCode", "nunique"),
-            distinct_cities=("ClientCity", "nunique"),
-            threat_intel_hits=("is_threat_intel_match", "sum"),
-        )
-        .reset_index()
-    )
+    gold_users = build_gold_user_ip_daily(df_silver, date_str)
     gold_users.to_parquet(DEMO_DIR / "gold/user_ip_daily.parquet", index=False)
+
+    gold_suspicious = build_gold_suspicious_allowed_ips(df_silver, date_str)
+    if not gold_suspicious.empty:
+        gold_suspicious.to_parquet(DEMO_DIR / "gold/suspicious_allowed_ips.parquet", index=False)
 
     # Run Data Quality Checks
     dq_report = run_quality_checks(df_silver, df_ti_cidr)
 
+    demo_baseline = pd.DataFrame(
+        [
+            {
+                "user_id": uid,
+                "days_observed": 2 if uid == "usr-financeiro-02" else 5,
+                "known_regions": [reg],
+                "known_countries": [cc],
+                "known_asns": [asn, 22085] if uid == "usr-comercial-01" else [asn],
+                "known_devices": ["desktop"],
+                "total_requests": 300,
+            }
+            for uid, _acc, _ip, asn, cc, reg, _city in normal_users
+        ]
+        + [
+            {
+                "user_id": "usr-ops-01",
+                "days_observed": 5,
+                "known_regions": ["SP"],
+                "known_countries": ["br"],
+                "known_asns": [28573],
+                "known_devices": ["desktop", "mobile"],
+                "total_requests": 40,
+            }
+        ]
+    )
+
     # Run Phase 2 Detection Rules
-    alerts = evaluate_window(df_silver)
+    alerts = evaluate_window(df_silver, df_baseline=demo_baseline, protected_ips=["198.51.100.10"])
+    planted_rules = {
+        "THREAT_INTEL_ALLOWED_200",
+        "IMPOSSIBLE_TRAVEL_REGION",
+        "AUTH_BRUTEFORCE_SUCCESS",
+        "NEW_ASN_FOR_USER",
+        "NEW_DEVICE_FOR_USER",
+        "CONCURRENT_SESSION_USER",
+        "AUTH_STUFFING_DISTRIBUTED",
+        "AUTH_EXFIL_VOLUME",
+    }
+    fired_rules = {a.rule for a in alerts}
+    if fired_rules != planted_rules or len(alerts) != len(planted_rules):
+        raise RuntimeError(
+            f"Demo detection mismatch: expected planted attacks {sorted(planted_rules)}, "
+            f"got {len(alerts)} alerts with rules {sorted(fired_rules)}"
+        )
+    alert_dicts = [a.to_dict() for a in alerts]
     (DEMO_DIR / "gold/alerts.json").write_text(
-        json.dumps([a.to_dict() for a in alerts], indent=2, ensure_ascii=False), encoding="utf-8"
+        json.dumps(alert_dicts, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    cases = upsert_open_cases([], alert_dicts)
+    (DEMO_DIR / "gold/cases.json").write_text(json.dumps({"cases": cases}, indent=2, ensure_ascii=False), encoding="utf-8")
+    (DEMO_DIR / "gold/phase3_observation.json").write_text(
+        json.dumps(phase3_observation_report(cases, alert_dicts), indent=2, ensure_ascii=False), encoding="utf-8"
     )
     (DEMO_DIR / "gold/quality_report.json").write_text(
         json.dumps(dq_report.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8"
@@ -314,7 +436,7 @@ def generate_and_run() -> None:
     for c in dq_report.checks:
         print(f"  [{'OK' if c.passed else 'FAIL'}] {c.name}: {c.message}")
 
-    print(f"\nAlertas de Alta Confiança disparados: {len(alerts)} (0 falsos positivos!)")
+    print(f"\nAlertas de Alta Confiança disparados: {len(alerts)} (falsos positivos calibrados ignorados)")
     for a in alerts:
         print("-" * 60)
         print(format_telegram_message(a))

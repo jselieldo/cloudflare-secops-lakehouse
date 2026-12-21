@@ -18,4 +18,4 @@ O Logpush mede consumo por **bytes não compactados entregues** (franquia gratui
 ## Consequências
 
 - **Positivas:** elimina ~45–50% de ruído interno (falsos `504`), reduz o volume mensal não compactado para **~5,5–6,5 GB/mês** (~25% da franquia gratuita) e mantém visibilidade total de segurança sobre todos os hosts e rotas.
-- **Negativas / Trade-offs:** sub-requisições internas de edge/workers não são registradas nesse job (o que é desejado para análise de ameaças externas).
+- **Negativas / Trade-offs:** sub-requisições internas de edge/workers não são registradas nesse job (o que é desejado para análise de ameaças externas). `filter_attack_traffic: true` existe para proteger a franquia de 25 GB em picos classificados como ataque; este repositório não mede quais eventos a Cloudflare omite com esse filtro. O dashboard trata `SecurityAction` vazio como permitido, o mesmo critério das regras.

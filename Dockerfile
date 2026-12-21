@@ -21,6 +21,7 @@ RUN pip install --no-cache-dir --upgrade pip \
     && chown -R secops:secops /app /home/secops
 
 COPY --chown=secops:secops app ./app
+COPY --chown=secops:secops .streamlit ./.streamlit
 
 USER secops
 

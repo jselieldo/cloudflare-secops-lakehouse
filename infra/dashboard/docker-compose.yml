@@ -24,7 +24,7 @@ services:
   # Option B: Cloudflare Tunnel + Cloudflare Access (Zero Trust)
   # Start BOTH Option A + Option B with: docker compose --profile tunnel up -d --build
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:2026.12.1
     container_name: secops-dashboard-tunnel
     restart: unless-stopped
     profiles:

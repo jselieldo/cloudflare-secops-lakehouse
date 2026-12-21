@@ -1,4 +1,8 @@
-"""Configuration loader using environment variables (never hardcode secrets)."""
+"""Configuration loader using environment variables (never hardcode secrets).
+
+Supports both `MINIO_ENDPOINT_URL` / `MINIO_ACCESS_KEY_ID` / `MINIO_SECRET_ACCESS_KEY`
+and dashboard aliases `MINIO_ENDPOINT` / `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY`.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +11,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import load_dotenv
+
+
+def _first_env(*names: str, default: str = "") -> str:
+    for name in names:
+        val = os.getenv(name, "").strip()
+        if val:
+            return val
+    return default
 
 
 @dataclass(frozen=True)
@@ -34,21 +46,30 @@ class Settings:
     local_work_dir: Path
 
 
-def load_settings(env_file: str | None = None) -> Settings:
-    load_dotenv(dotenv_path=env_file)
+def load_settings(env_file: str | Path | None = None) -> Settings:
+    target_env = Path(env_file) if env_file is not None else (Path.cwd() / ".env")
+    if target_env.is_file():
+        load_dotenv(dotenv_path=target_env)
+    raw_minio_ep = _first_env("MINIO_ENDPOINT_URL", "MINIO_ENDPOINT", default="http://localhost:9000")
+    if not raw_minio_ep.startswith(("http://", "https://")):
+        secure = os.getenv("MINIO_SECURE", "false").strip().lower() in {"1", "true", "yes"}
+        raw_minio_ep = f"{'https' if secure else 'http'}://{raw_minio_ep}"
+
     return Settings(
-        r2_endpoint_url=os.getenv("R2_ENDPOINT_URL", ""),
-        r2_access_key_id=os.getenv("R2_ACCESS_KEY_ID", ""),
-        r2_secret_access_key=os.getenv("R2_SECRET_ACCESS_KEY", ""),
-        r2_bucket=os.getenv("R2_BUCKET", "cloudflare-http-logs"),
-        minio_endpoint_url=os.getenv("MINIO_ENDPOINT_URL", "http://localhost:9000"),
-        minio_access_key_id=os.getenv("MINIO_ACCESS_KEY_ID", ""),
-        minio_secret_access_key=os.getenv("MINIO_SECRET_ACCESS_KEY", ""),
-        minio_bucket_bronze=os.getenv("MINIO_BUCKET_BRONZE", "secops-bronze"),
-        minio_bucket_silver=os.getenv("MINIO_BUCKET_SILVER", "secops-silver"),
-        minio_bucket_gold=os.getenv("MINIO_BUCKET_GOLD", "secops-gold"),
-        minio_bucket_threat_intel=os.getenv("MINIO_BUCKET_THREAT_INTEL", "secops-threat-intel"),
-        loki_url=os.getenv("LOKI_URL", "http://localhost:3100").rstrip("/"),
-        loki_crm_query=os.getenv("LOKI_CRM_QUERY", '{job="nestjs-app",service="crm-backend"}'),
-        local_work_dir=Path(os.getenv("LOCAL_WORK_DIR", "./demo_data")),
+        r2_endpoint_url=_first_env("R2_ENDPOINT_URL", default=""),
+        r2_access_key_id=_first_env("R2_ACCESS_KEY_ID", default=""),
+        r2_secret_access_key=_first_env("R2_SECRET_ACCESS_KEY", default=""),
+        r2_bucket=_first_env("R2_BUCKET", "SECOPS_R2_BUCKET", default="cloudflare-http-logs"),
+        minio_endpoint_url=raw_minio_ep.rstrip("/"),
+        minio_access_key_id=_first_env("MINIO_ACCESS_KEY_ID", "MINIO_ACCESS_KEY", default=""),
+        minio_secret_access_key=_first_env("MINIO_SECRET_ACCESS_KEY", "MINIO_SECRET_KEY", default=""),
+        minio_bucket_bronze=_first_env("MINIO_BUCKET_BRONZE", "SECOPS_BUCKET_BRONZE", default="secops-bronze"),
+        minio_bucket_silver=_first_env("MINIO_BUCKET_SILVER", "SECOPS_BUCKET_SILVER", default="secops-silver"),
+        minio_bucket_gold=_first_env("MINIO_BUCKET_GOLD", "SECOPS_BUCKET_GOLD", default="secops-gold"),
+        minio_bucket_threat_intel=_first_env(
+            "MINIO_BUCKET_THREAT_INTEL", "SECOPS_BUCKET_THREAT_INTEL", default="secops-threat-intel"
+        ),
+        loki_url=_first_env("LOKI_URL", default="http://localhost:3100").rstrip("/"),
+        loki_crm_query=_first_env("LOKI_CRM_QUERY", default='{job="nestjs-app",service="crm-backend"}'),
+        local_work_dir=Path(_first_env("LOCAL_WORK_DIR", default="./demo_data")),
     )

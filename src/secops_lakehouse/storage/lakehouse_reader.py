@@ -2,6 +2,8 @@
 
 Uses DuckDB `CREATE SECRET` (no credentials interpolated into SQL queries) and strict
 `YYYYMMDD` partition filtering so the production dashboard only scans the requested window.
+Accepts both `MINIO_ENDPOINT` / `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` and pipeline
+`MINIO_ENDPOINT_URL` / `MINIO_ACCESS_KEY_ID` / `MINIO_SECRET_ACCESS_KEY` environment variables.
 """
 
 from __future__ import annotations
@@ -17,7 +19,17 @@ import boto3
 import duckdb
 import pandas as pd
 
+from secops_lakehouse.quality.checks import QUALITY_REPORT_PREFIX
+
 DATE_RE = re.compile(r"dt=(\d{8})/")
+
+
+def _env_or(*names: str, default: str = "") -> str:
+    for name in names:
+        val = os.getenv(name, "").strip()
+        if val:
+            return val
+    return default
 
 
 @dataclass(frozen=True)
@@ -32,19 +44,24 @@ class S3LakehouseConfig:
 
     @classmethod
     def from_env(cls) -> S3LakehouseConfig | None:
-        endpoint = os.getenv("MINIO_ENDPOINT", "").strip()
-        access_key = os.getenv("MINIO_ACCESS_KEY", "").strip()
-        secret_key = os.getenv("MINIO_SECRET_KEY", "").strip()
+        endpoint = _env_or("MINIO_ENDPOINT", "MINIO_ENDPOINT_URL")
+        access_key = _env_or("MINIO_ACCESS_KEY", "MINIO_ACCESS_KEY_ID")
+        secret_key = _env_or("MINIO_SECRET_KEY", "MINIO_SECRET_ACCESS_KEY")
         if not (endpoint and access_key and secret_key):
             return None
+        explicit_secure = os.getenv("MINIO_SECURE", "").strip().lower()
+        if explicit_secure:
+            secure = explicit_secure in {"1", "true", "yes"}
+        else:
+            secure = endpoint.startswith("https://")
         return cls(
             endpoint=endpoint,
             access_key=access_key,
             secret_key=secret_key,
-            bucket_silver=os.getenv("MINIO_BUCKET_SILVER", "secops-silver").strip(),
-            bucket_gold=os.getenv("MINIO_BUCKET_GOLD", "secops-gold").strip(),
-            secure=os.getenv("MINIO_SECURE", "false").strip().lower() in {"1", "true", "yes"},
-            region=os.getenv("MINIO_REGION", "us-east-1").strip() or "us-east-1",
+            bucket_silver=_env_or("MINIO_BUCKET_SILVER", "SECOPS_BUCKET_SILVER", default="secops-silver"),
+            bucket_gold=_env_or("MINIO_BUCKET_GOLD", "SECOPS_BUCKET_GOLD", default="secops-gold"),
+            secure=secure,
+            region=_env_or("MINIO_REGION", default="us-east-1"),
         )
 
     @property
@@ -62,7 +79,6 @@ class S3LakehouseConfig:
 def configure_duckdb_s3(con: duckdb.DuckDBPyConnection, cfg: S3LakehouseConfig) -> duckdb.DuckDBPyConnection:
     """Configure DuckDB httpfs with a scoped S3 SECRET for MinIO/R2."""
     con.execute("INSTALL httpfs; LOAD httpfs;")
-    # Escape single quotes defensively in case a secret contains one
     esc = lambda s: s.replace("'", "''")  # noqa: E731
     use_ssl = "true" if cfg.secure else "false"
     con.execute(
@@ -150,19 +166,36 @@ def load_s3_alerts(cfg: S3LakehouseConfig, lookback_days: int = 7) -> list[dict[
     except Exception:
         return []
 
-    # Sort newest first
     alerts.sort(key=lambda a: str(a.get("detected_at_utc", "")), reverse=True)
     return alerts
 
 
-def load_s3_quality_report(cfg: S3LakehouseConfig) -> dict[str, Any]:
-    """Read the latest `quality_report.json` from `s3://<gold>/quality/` if present."""
+def load_s3_json(cfg: S3LakehouseConfig, key: str) -> dict[str, Any] | list[Any]:
+    """Read a JSON object from Gold. Returns `{}` when the key is missing or unreadable."""
     client = _make_boto_client(cfg)
     try:
-        resp = client.list_objects_v2(Bucket=cfg.bucket_gold, Prefix="quality/")
-        keys = sorted(obj["Key"] for obj in resp.get("Contents", []) if obj["Key"].endswith(".json"))
+        raw = client.get_object(Bucket=cfg.bucket_gold, Key=key)["Body"].read().decode("utf-8")
+        parsed = json.loads(raw)
+        if isinstance(parsed, (dict, list)):
+            return parsed
+        return {}
+    except Exception:
+        return {}
+
+
+def load_s3_quality_report(cfg: S3LakehouseConfig) -> dict[str, Any]:
+    """Read the latest `dt=YYYYMMDD.json` quality report from `s3://<gold>/quality_reports/`."""
+    client = _make_boto_client(cfg)
+    keys: list[str] = []
+    try:
+        paginator = client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=cfg.bucket_gold, Prefix=f"{QUALITY_REPORT_PREFIX}/"):
+            for obj in page.get("Contents", []):
+                if obj["Key"].endswith(".json"):
+                    keys.append(obj["Key"])
         if not keys:
             return {}
+        keys.sort()
         raw = client.get_object(Bucket=cfg.bucket_gold, Key=keys[-1])["Body"].read().decode("utf-8")
         return json.loads(raw)
     except Exception:

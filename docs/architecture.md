@@ -6,15 +6,16 @@ O ambiente envolve três camadas já existentes:
 
 1. **Borda (Cloudflare — Plano Free):**
    - Zonas monitoradas: múltiplos domínios da conta (ex.: `app.example.com`, `api.example.com`, `ops.example.com`).
-   - **Logpush Job `2090558`** (`account-http-logs-r2`, escopo da conta):
+   - **Logpush Job** (`account-http-logs-r2`, escopo da conta):
+     - Identificador do job: placeholder `<LOGPUSH_JOB_ID>` (não versionar o ID real).
      - Dataset: `http_requests` (`ndjson`, timestamps `rfc3339`, compactado `.log.gz`).
-     - Filtros: `ClientRequestSource == "eyeball"` e `filter_attack_traffic: true`.
+     - Filtros: `ClientRequestSource == "eyeball"` e `filter_attack_traffic: true` (proteção de franquia; o conjunto omitido não é medido neste repositório).
      - Agrupamento: `max_upload_interval_seconds: 300`, `max_upload_bytes: 50MB`, `max_upload_records: 100000`.
      - Destino: **Cloudflare R2** (`cloudflare-http-logs/{DATE}`), classe `Standard`, com regra de ciclo de vida (`expire-http-logs-30d`) apagando objetos após 30 dias.
 2. **Produção (`vps-prd`):**
    - `cloudflared` → `npm` (Nginx Proxy Manager) → `next-front-crm-prd` / `nest-api-crm`.
-   - `container_promtail` envia logs estruturados do `nest-api-crm` (contendo `cf` = `RayID`, `userId`, `accountId`, `route`, `statusCode`, `responseTimeMs`) para o Loki na `vps-dev`.
-3. **Observabilidade & Dados (`vps-dev`):**
+   - `container_promtail` envia logs estruturados do `nest-api-crm` (contendo `RayID` em `cfRay`/`correlationId`/`requestId` ou prefixo `cf:`, além de `userId`, `accountId`, `route`, `statusCode`, `responseTimeMs`) para o Loki na `vps-dev`.
+3. **Observabilidade & Dados (`vps-dev`):** Loki e MinIO são descritos neste host. As DAGs Airflow foram validadas em `vps-oci-dev`, com acesso Tailscale ao Loki. Os dois nomes aparecem na documentação operacional; este arquivo não unifica os hosts.
    - `container_loki`, `minio`, `postgres_container`, `redis_container`, `prometheus`, `alertmanager` e `cloudflare-exporter`.
 
 ## 2. Fluxo de Dados (Arquitetura Medallion)
@@ -22,12 +23,12 @@ O ambiente envolve três camadas já existentes:
 ```mermaid
 flowchart TD
     subgraph Cloudflare["Cloudflare (Custo US$ 0,00/mês)"]
-        LP["Logpush Job 2090558\n(36 campos, eyeball)"] --> R2["R2: cloudflare-http-logs\n(Retenção 30d)"]
+        LP["Logpush Job\n(36 campos, eyeball)"] --> R2["R2: cloudflare-http-logs\n(Retenção 30d)"]
     end
 
     subgraph ExternalFeeds["Feeds Abertos de Threat Intel"]
         FH["FireHOL (level1/level2)"]
-        AB["Abuse.ch (Feodo / ThreatFox)"]
+        AB["Abuse.ch Feodo Tracker"]
     end
 
     subgraph VPS_DEV["vps-dev (Lakehouse SecOps)"]
@@ -35,7 +36,7 @@ flowchart TD
         B["MinIO: secops-bronze\n(cloudflare_http/*.log.gz + loki_crm/*.parquet)"]
         TI["MinIO: secops-threat-intel\n(iocs_ip.parquet + iocs_cidr.parquet)"]
         S["MinIO: secops-silver\n(http_enriched/dt=YYYYMMDD/*.parquet)"]
-        G["MinIO: secops-gold\n(user_ip_daily, suspicious_ips, asn_baseline)"]
+        G["MinIO: secops-gold\n(user_ip_daily, suspicious_allowed_ips, user_baseline, alerts, quality_reports)"]
         DUCK["DuckDB Engine\n(JOIN RayID + CIDR + Analytics)"]
     end
 

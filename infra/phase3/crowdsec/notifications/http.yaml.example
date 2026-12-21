@@ -1,3 +1,14 @@
+# Copy to `notifications/http.yaml` on your server and replace `<CROWDSEC_WEBHOOK_TOKEN>` (NEVER commit secrets).
+#
+# IMPORTANT LIMITATION (CrowdSec HTTP Notification Plugin):
+# CrowdSec's built-in `http` plugin renders `format` via Go `text/template`, while `headers` is a static
+# string map evaluated at startup — it CANNOT compute per-request `X-SecOps-Timestamp` + `X-SecOps-Signature`
+# (HMAC-SHA256) over the rendered request body.
+#
+# Do NOT send `SECOPS_WEBHOOK_SECRET` here and do NOT point CrowdSec at `/webhook/secops-alert` (which strictly
+# enforces HMAC-SHA256 + 300s anti-replay for Airflow Detector and Dashboard).
+# Instead, CrowdSec posts over the internal Docker network to the dedicated `/webhook/secops-crowdsec` endpoint
+# authenticated by a separate scoped bearer token (`CROWDSEC_WEBHOOK_TOKEN`).
 type: http
 name: http_n8n_soar
 log_level: info
@@ -20,8 +31,8 @@ format: |
   }
   {{- end -}}
 
-url: http://n8n_container:5678/webhook/secops-alert
+url: http://n8n_container:5678/webhook/secops-crowdsec
 method: POST
 headers:
   Content-Type: application/json
-  X-SecOps-Secret: "<SECOPS_WEBHOOK_SECRET>"
+  Authorization: "Bearer <CROWDSEC_WEBHOOK_TOKEN>"

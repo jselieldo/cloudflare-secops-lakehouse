@@ -1,4 +1,4 @@
-"""Data Quality assertions for Bronze/Silver logs and Threat Intel freshness."""
+"""Data Quality assertions for Bronze/Silver logs, Loki correlation, and Threat Intel freshness."""
 
 from __future__ import annotations
 
@@ -21,6 +21,8 @@ REQUIRED_LOGPUSH_FIELDS = {
     "EdgeResponseStatus",
     "SecurityAction",
 }
+
+QUALITY_REPORT_PREFIX = "quality_reports"
 
 
 @dataclass
@@ -50,8 +52,18 @@ def run_quality_checks(
     df_ti_cidr: pd.DataFrame | None = None,
     max_feed_age_hours: int = 36,
     min_ray_id_fill_rate: float = 0.99,
+    loki_available: bool = True,
+    loki_truncated: bool = False,
+    require_loki_join: bool | None = None,
+    min_loki_join_rate: float = 0.0,
+    prior_join_rates: list[float] | None = None,
+    join_drift_enforce: bool = False,
 ) -> QualityReport:
-    """Validate schema integrity, RayID completeness, eyeball purity, and Threat Intel freshness."""
+    """Validate schema integrity, RayID completeness, eyeball purity, Loki JOIN health, and Threat Intel freshness.
+
+    Per D2: if Loki is unavailable, truncated at slice limits, or yields 0% JOIN when correlation is expected,
+    Data Quality FAILS (`passed=False`) so identity-blind runs are never masked as green.
+    """
     now = datetime.now(timezone.utc)
     checks: list[CheckResult] = []
 
@@ -79,7 +91,11 @@ def run_quality_checks(
         )
 
         # 3. RayID completeness
-        ray_fill = float(df_silver["RayID"].notna().mean()) if "RayID" in df_silver.columns else 0.0
+        if "RayID" in df_silver.columns:
+            ray_series = df_silver["RayID"].dropna().astype(str).str.strip()
+            ray_fill = float((ray_series != "").sum() / row_count)
+        else:
+            ray_fill = 0.0
         checks.append(
             CheckResult(
                 name="ray_id_completeness",
@@ -101,17 +117,52 @@ def run_quality_checks(
                 )
             )
 
-        # 5. Informational: Loki RayID join rate
-        if "user_id" in df_silver.columns:
-            join_rate = float(df_silver["user_id"].notna().mean())
+        # 5. Loki RayID JOIN health (fails when Loki is unavailable, truncated, or 0 matches)
+        check_loki = require_loki_join if require_loki_join is not None else (
+            "user_id" in df_silver.columns or not loki_available or loki_truncated
+        )
+        if check_loki:
+            join_rate = float(df_silver["user_id"].notna().mean()) if "user_id" in df_silver.columns else 0.0
+            if not loki_available:
+                loki_passed = False
+                loki_msg = "Loki indisponível durante extração (regras por user_id degradadas)"
+            elif loki_truncated:
+                loki_passed = False
+                loki_msg = f"Extração Loki truncada/incompleta (taxa JOIN {join_rate:.2%})"
+            else:
+                loki_passed = join_rate > min_loki_join_rate
+                loki_msg = (
+                    f"Taxa de correlação com user_id (Loki): {join_rate:.2%}"
+                    if loki_passed
+                    else f"Taxa de correlação com user_id abaixo do mínimo ({join_rate:.2%} <= {min_loki_join_rate:.2%})"
+                )
             checks.append(
                 CheckResult(
                     name="loki_user_join_rate",
-                    passed=True,  # Informational metric (varies by unauthenticated/public traffic)
-                    message=f"Taxa de correlação com user_id (Loki): {join_rate:.2%}",
+                    passed=loki_passed,
+                    message=loki_msg,
                     metric=round(join_rate, 4),
                 )
             )
+            priors = [float(x) for x in (prior_join_rates or []) if x is not None]
+            if priors:
+                ordered = sorted(priors)
+                mid = len(ordered) // 2
+                median_rate = ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
+                drifted = median_rate > 0 and join_rate < (median_rate * 0.5)
+                drift_passed = (not drifted) or (not join_drift_enforce)
+                checks.append(
+                    CheckResult(
+                        name="loki_join_rate_drift",
+                        passed=drift_passed,
+                        message=(
+                            f"Taxa JOIN {join_rate:.2%} vs mediana recente {median_rate:.2%}"
+                            + ("" if drift_passed else " (queda acima de 50%)")
+                            + ("" if join_drift_enforce else " [observação]")
+                        ),
+                        metric=round(join_rate, 4),
+                    )
+                )
 
     # 6. Threat Intel feed freshness & volume
     if df_ti_cidr is not None:
@@ -120,9 +171,12 @@ def run_quality_checks(
         age_msg = "feed vazio"
         if ti_count > 0 and "ingested_at_utc" in df_ti_cidr.columns:
             latest_ts = pd.to_datetime(df_ti_cidr["ingested_at_utc"], utc=True).max()
-            age = now - latest_ts.to_pydatetime()
-            fresh = age <= timedelta(hours=max_feed_age_hours)
-            age_msg = f"{ti_count} CIDRs, idade {age.total_seconds() / 3600:.1f}h"
+            if pd.notna(latest_ts):
+                age = now - latest_ts.to_pydatetime()
+                fresh = age <= timedelta(hours=max_feed_age_hours)
+                age_msg = f"{ti_count} CIDRs, idade {age.total_seconds() / 3600:.1f}h"
+        elif ti_count > 0:
+            age_msg = f"{ti_count} CIDRs sem coluna ingested_at_utc"
         checks.append(
             CheckResult(
                 name="threat_intel_freshness",

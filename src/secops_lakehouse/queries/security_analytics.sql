@@ -1,5 +1,15 @@
--- Queries exploratórias DuckDB para análise de segurança na camada Silver/Gold
--- Foco: tráfego NÃO bloqueado pelo WAF (SecurityAction vazio)
+-- Queries exploratórias de Threat Hunting (DuckDB) sobre as camadas Silver e Gold.
+-- Foco: tráfego NÃO mitigado pelo WAF (`COALESCE(SecurityAction, '') = ''`).
+--
+-- NOTA SOBRE LIMIARES (Exploratório vs. Produção):
+-- Estas queries são para hunting manual por analista e usam sensibilidade mais ampla que o detector automático:
+--   • Detector automático de 15 min (`AUTH_BRUTEFORCE_SUCCESS` em `rules.py`):
+--       >= 20 respostas 401 em `/api/auth/*` + >= 1 resposta 200 em `/api/auth/*` na janela.
+--   • Tabela Gold diária (`suspicious_allowed_ips` em `build_silver_gold.py`):
+--       match em Threat Intel OU (>= 20 respostas 401 em `/api/auth/*` E >= 1 resposta 200 em `/api/auth/*`) OU >= 30 respostas 401 totais no dia com algum 200.
+--   • Query exploratória #3 abaixo (hunting manual):
+--       filtra candidatos já presentes em `suspicious_allowed_ips` com `status_401 >= 20 AND status_200 >= 1`
+--       (ou reduza para `>= 5` durante investigação manual de ataques lentos / low-and-slow sobre Silver).
 
 -- 1. Contas de usuário acessadas por múltiplos estados/países ou múltiplos IPs no mesmo dia
 SELECT
@@ -35,7 +45,7 @@ WHERE threat_sources <> '' AND status_200 > 0
 ORDER BY status_200 DESC
 LIMIT 50;
 
--- 3. Possível brute force / credential stuffing bem-sucedido (muitos 401 + 200)
+-- 3. Hunting exploratório: candidatos a brute force / credential stuffing na tabela Gold diária
 SELECT
     dt,
     ClientIP,
@@ -45,11 +55,11 @@ SELECT
     status_200,
     distinct_users
 FROM read_parquet('s3://secops-gold/suspicious_allowed_ips/dt=*/data.parquet')
-WHERE status_401 >= 5 AND status_200 >= 1
+WHERE status_401 >= 20 AND status_200 >= 1
 ORDER BY status_401 DESC
 LIMIT 50;
 
--- 4. Possível extração em massa (scraping autenticado) em endpoints /api/sales ou /api/leads
+-- 4. Hunting exploratório: possível extração em massa (scraping autenticado) em endpoints /api/sales ou /api/leads
 SELECT
     ClientIP,
     ClientASN,
@@ -57,7 +67,7 @@ SELECT
     COUNT(*) AS reqs,
     SUM(EdgeResponseBytes) / (1024.0 * 1024.0) AS total_mb
 FROM read_parquet('s3://secops-silver/http_enriched/dt=*/data.parquet')
-WHERE (SecurityAction IS NULL OR SecurityAction = '')
+WHERE COALESCE(SecurityAction, '') = ''
   AND EdgeResponseStatus = 200
   AND (ClientRequestURI LIKE '/api/sales%' OR ClientRequestURI LIKE '/api/leads%')
 GROUP BY ClientIP, ClientASN, user_id

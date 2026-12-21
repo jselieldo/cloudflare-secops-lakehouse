@@ -17,12 +17,32 @@ from typing import Any
 import duckdb
 
 from secops_lakehouse.copilot.llm_client import LLMConfig, MultiLLMClient
+from secops_lakehouse.detection.uri_redaction import redact_sensitive_uri
 from secops_lakehouse.storage.lakehouse_reader import build_parquet_source_sql
 
 FORBIDDEN_SQL_RE = re.compile(
-    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|TRUNCATE|COPY|ATTACH|DETACH|PRAGMA|SET|CALL|EXEC|EXPORT|IMPORT)\b",
+    r"\b("
+    r"INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|TRUNCATE|COPY|ATTACH|DETACH|"
+    r"PRAGMA|SET|CALL|EXEC|EXPORT|IMPORT|INSTALL|LOAD|FORCE|CHECKPOINT|VACUUM|BEGIN|COMMIT|ROLLBACK"
+    r")\b",
     re.IGNORECASE,
 )
+
+FORBIDDEN_TABLE_FUNC_RE = re.compile(
+    r"\b("
+    r"read_csv|read_csv_auto|read_parquet|read_json|read_json_auto|read_json_objects|"
+    r"read_ndjson|read_ndjson_auto|read_ndjson_objects|read_text|read_blob|read_xlsx|"
+    r"parquet_scan|parquet_metadata|parquet_schema|parquet_file_metadata|parquet_kv_metadata|"
+    r"glob|sniff_csv|sniff_json|"
+    r"iceberg_scan|iceberg_metadata|iceberg_snapshots|delta_scan|"
+    r"sqlite_scan|sqlite_attach|postgres_scan|postgres_attach|mysql_scan|excel_scan|"
+    r"duckdb_secrets|duckdb_settings|duckdb_extensions|duckdb_databases|getenv|current_setting"
+    r")\s*\(",
+    re.IGNORECASE,
+)
+
+FORBIDDEN_STRING_SOURCE_RE = re.compile(r"\b(?:FROM|JOIN)\s*['\"]", re.IGNORECASE)
+SQL_COMMENT_RE = re.compile(r"(--[^\r\n]*|/\*[\s\S]*?\*/)")
 
 INJECTION_PATTERNS = [
     re.compile(r"</?untrusted_log_data>", re.IGNORECASE),
@@ -43,8 +63,9 @@ REGRAS ESTRITAS DE SEGURANÇA:
 
 
 def validate_readonly_sql(sql: str) -> str:
-    """Ensure a SQL query is a single read-only SELECT statement."""
-    cleaned = sql.strip().rstrip(";").strip()
+    """Ensure a SQL query is a single read-only SELECT/WITH query without file/network table functions."""
+    without_comments = SQL_COMMENT_RE.sub(" ", sql)
+    cleaned = without_comments.strip().rstrip(";").strip()
     if not cleaned:
         raise ValueError("Empty SQL query")
     if ";" in cleaned:
@@ -53,16 +74,19 @@ def validate_readonly_sql(sql: str) -> str:
         raise ValueError("Only read-only SELECT/WITH queries are allowed")
     if FORBIDDEN_SQL_RE.search(cleaned):
         raise ValueError("Forbidden DDL/DML keyword detected in SQL query")
+    if FORBIDDEN_TABLE_FUNC_RE.search(cleaned) or FORBIDDEN_STRING_SOURCE_RE.search(cleaned):
+        raise ValueError("External file/network table functions and path literals are forbidden in SQL guard")
     return cleaned
 
 
 def sanitize_untrusted_log_field(value: Any, max_len: int = 180) -> str:
-    """Strip control chars, neutralize prompt injection markers, and truncate untrusted log fields."""
+    """Strip control chars, redact sensitive URI query params, neutralize prompt injection, and truncate."""
     if value is None:
         return ""
     text = str(value)
     # Remove ASCII control characters
     text = re.sub(r"[\x00-\x1f\x7f]", " ", text)
+    text = redact_sensitive_uri(text)
     for pat in INJECTION_PATTERNS:
         text = pat.sub("[REDACTED_INJECTION_ATTEMPT]", text)
     text = re.sub(r"\s+", " ", text).strip()
@@ -115,7 +139,7 @@ class SOCCopilot:
                 ANY_VALUE(ClientRegionCode) AS region,
                 ANY_VALUE(ClientCity) AS city,
                 COUNT(*) AS total_reqs,
-                SUM(CASE WHEN COALESCE(SecurityAction, '') = 'block' THEN 1 ELSE 0 END) AS waf_blocked,
+                SUM(CASE WHEN COALESCE(SecurityAction, '') <> '' THEN 1 ELSE 0 END) AS waf_blocked,
                 SUM(CASE WHEN EdgeResponseStatus = 200 THEN 1 ELSE 0 END) AS status_200,
                 SUM(CASE WHEN EdgeResponseStatus = 401 THEN 1 ELSE 0 END) AS status_401,
                 SUM(CASE WHEN EdgeResponseStatus = 403 THEN 1 ELSE 0 END) AS status_403,

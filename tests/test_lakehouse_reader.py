@@ -30,10 +30,10 @@ def test_build_parquet_source_sql_supports_glob_and_uri_list() -> None:
     assert sql_glob == "read_parquet('demo_data/silver/*.parquet', union_by_name=true)"
 
     sql_list = build_parquet_source_sql(
-        ["s3://secops-silver/http_events/dt=20261213/data.parquet", "s3://secops-silver/http_events/dt=20261214/data.parquet"]
+        ["s3://secops-silver/http_enriched/dt=20261213/data.parquet", "s3://secops-silver/http_enriched/dt=20261214/data.parquet"]
     )
-    assert "s3://secops-silver/http_events/dt=20261213/data.parquet" in sql_list
-    assert "s3://secops-silver/http_events/dt=20261214/data.parquet" in sql_list
+    assert "s3://secops-silver/http_enriched/dt=20261213/data.parquet" in sql_list
+    assert "s3://secops-silver/http_enriched/dt=20261214/data.parquet" in sql_list
     assert sql_list.startswith("read_parquet([")
 
     with pytest.raises(ValueError):

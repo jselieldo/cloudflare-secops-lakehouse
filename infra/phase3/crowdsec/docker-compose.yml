@@ -1,6 +1,6 @@
 services:
   crowdsec:
-    image: crowdsecurity/crowdsec:latest
+    image: crowdsecurity/crowdsec:v1.8.3
     container_name: crowdsec
     restart: unless-stopped
     environment:
@@ -22,7 +22,7 @@ services:
       - app_network
 
   cloudflare-bouncer:
-    image: crowdsecurity/cloudflare-bouncer:latest
+    image: crowdsecurity/cloudflare-bouncer:v0.3.0
     container_name: crowdsec-cloudflare-bouncer
     restart: unless-stopped
     depends_on:
