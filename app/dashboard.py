@@ -492,7 +492,22 @@ with tab1:
         st.dataframe(pd.DataFrame(visible_cases), use_container_width=True, hide_index=True)
         case_ids = [str(c.get("case_id")) for c in visible_cases]
         chosen_case = st.selectbox("Caso", case_ids)
-        actor = st.text_input("Analista", value=os.getenv("SECOPS_ANALYST", "soc-analyst"))
+        cf_access_email = ""
+        try:
+            headers = getattr(st, "context", None) and getattr(st.context, "headers", None)
+            if headers:
+                cf_access_email = str(
+                    headers.get("Cf-Access-Authenticated-User-Email")
+                    or headers.get("cf-access-authenticated-user-email")
+                    or ""
+                ).strip()
+        except Exception:
+            cf_access_email = ""
+        if cf_access_email:
+            actor = cf_access_email
+            st.text_input("Analista (Cloudflare Access)", value=actor, disabled=True)
+        else:
+            actor = st.text_input("Analista", value=os.getenv("SECOPS_ANALYST", "soc-analyst"))
         b_ack, b_fp, b_hitl, b_close = st.columns(4)
         decision = None
         if b_ack.button("Ack"):

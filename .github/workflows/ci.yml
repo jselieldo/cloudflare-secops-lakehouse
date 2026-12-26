@@ -33,3 +33,8 @@ jobs:
 
       - name: Run 2-minute local demo smoke test
         run: python scripts/run_demo.py
+
+      - name: Dependency vulnerability scan (pip-audit)
+        run: |
+          pip install --no-cache-dir pip-audit
+          pip-audit --desc on

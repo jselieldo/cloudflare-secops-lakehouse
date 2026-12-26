@@ -15,6 +15,13 @@ services:
       # Option A (Tailscale): set DASHBOARD_BIND_IP to your server's Tailscale IP (e.g. 100.x.y.z)
       # Option B only (Cloudflare Tunnel): keep default 127.0.0.1 so port 8501 is never exposed publicly
       - "${DASHBOARD_BIND_IP:-127.0.0.1}:8501:8501"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
     mem_limit: 1536m
     networks:
       - secops_dash_net
@@ -33,6 +40,11 @@ services:
     depends_on:
       secops-dashboard:
         condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
     mem_limit: 128m
     networks:
       - secops_dash_net

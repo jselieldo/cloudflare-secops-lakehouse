@@ -11,10 +11,14 @@ Allows running the entire pipeline on a single VPS via cron/supercronic/systemd 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
+import tempfile
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import boto3
@@ -137,32 +141,56 @@ def cmd_compact(cfg: Settings, date_str: str, delete_staging: bool = True) -> di
     )
 
 
+@contextlib.contextmanager
+def _detector_lock(lock_path: Path | None = None) -> Iterator[bool]:
+    """Acquire a non-blocking exclusive lock on POSIX to prevent overlapping detector cycles."""
+    target = lock_path or Path(tempfile.gettempdir()) / "secops-detector.lock"
+    try:
+        import fcntl
+    except ImportError:
+        yield True
+        return
+    with target.open("a+", encoding="utf-8") as fh:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def cmd_detector(cfg: Settings) -> dict[str, Any]:
-    r2 = _build_r2_client(cfg)
-    minio = _build_minio_client(cfg)
-    protected = [p.strip() for p in os.getenv("SECOPS_PROTECTED_IPS", "").split(",") if p.strip()]
-    loki_fetcher = (
-        (lambda *_args, **_kwargs: ([], False, False)) if not _loki_enabled() else None
-    )
-    write_silver = os.getenv("SECOPS_DETECTOR_WRITE_SILVER", "").strip().lower() in {"1", "true", "yes"}
-    return run_detector_cycle(
-        r2_client=r2,
-        minio_client=minio,
-        r2_bucket=cfg.r2_bucket,
-        bucket_gold=cfg.minio_bucket_gold,
-        bucket_threat_intel=cfg.minio_bucket_threat_intel,
-        bucket_silver=cfg.minio_bucket_silver if write_silver else None,
-        loki_url=cfg.loki_url,
-        loki_query=cfg.loki_crm_query,
-        tg_token=os.getenv("SECOPS_TELEGRAM_BOT_TOKEN", "").strip(),
-        tg_chat=os.getenv("SECOPS_TELEGRAM_CHAT_ID", "").strip(),
-        cf_account_id=os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip(),
-        cf_intel_token=os.getenv("CF_INTEL_API_TOKEN", "").strip(),
-        soar_url=os.getenv("SECOPS_SOAR_WEBHOOK_URL", "").strip(),
-        soar_secret=os.getenv("SECOPS_SOAR_WEBHOOK_SECRET", "").strip(),
-        protected_ips=protected,
-        loki_fetcher=loki_fetcher,
-    )
+    with _detector_lock() as acquired:
+        if not acquired:
+            return {"skipped": True, "reason": "detector_already_running"}
+        r2 = _build_r2_client(cfg)
+        minio = _build_minio_client(cfg)
+        protected = [p.strip() for p in os.getenv("SECOPS_PROTECTED_IPS", "").split(",") if p.strip()]
+        loki_fetcher = (
+            (lambda *_args, **_kwargs: ([], False, False)) if not _loki_enabled() else None
+        )
+        write_silver = os.getenv("SECOPS_DETECTOR_WRITE_SILVER", "").strip().lower() in {"1", "true", "yes"}
+        return run_detector_cycle(
+            r2_client=r2,
+            minio_client=minio,
+            r2_bucket=cfg.r2_bucket,
+            bucket_gold=cfg.minio_bucket_gold,
+            bucket_threat_intel=cfg.minio_bucket_threat_intel,
+            bucket_silver=cfg.minio_bucket_silver if write_silver else None,
+            loki_url=cfg.loki_url,
+            loki_query=cfg.loki_crm_query,
+            tg_token=os.getenv("SECOPS_TELEGRAM_BOT_TOKEN", "").strip(),
+            tg_chat=os.getenv("SECOPS_TELEGRAM_CHAT_ID", "").strip(),
+            cf_account_id=os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip(),
+            cf_intel_token=os.getenv("CF_INTEL_API_TOKEN", "").strip(),
+            soar_url=os.getenv("SECOPS_SOAR_WEBHOOK_URL", "").strip(),
+            soar_secret=os.getenv("SECOPS_SOAR_WEBHOOK_SECRET", "").strip(),
+            protected_ips=protected,
+            loki_fetcher=loki_fetcher,
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:

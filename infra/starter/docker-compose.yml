@@ -51,6 +51,13 @@ services:
                 last_base = now.date()
             time.sleep(20)
     mem_limit: 512m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
     networks:
       - secops_starter_net
 
@@ -72,6 +79,13 @@ services:
       - s3
     ports:
       - "${DASHBOARD_BIND_IP:-127.0.0.1}:8501:8501"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
     mem_limit: 768m
     networks:
       - secops_starter_net
