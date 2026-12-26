@@ -948,7 +948,7 @@ with tab5:
             )
 
     llm_cfg = LLMConfig(provider=provider, api_key=api_key, model=model_name)
-    copilot = SOCCopilot(silver_glob=silver_path, llm_config=llm_cfg)
+    triage_cache: dict[str, tuple[dict[str, Any], str]] = st.session_state.setdefault("soc_triage_cache", {})
 
     mode = st.radio("O que deseja investigar?", ["Alerta Detectado", "IP Específico", "Usuário (user_id)"], horizontal=True)
 
@@ -965,6 +965,10 @@ with tab5:
             if chosen_alert.get("summary"):
                 st.info(str(chosen_alert["summary"]))
 
+            cache_key = (
+                f"{chosen_alert.get('rule')}:{chosen_alert.get('entity')}:"
+                f"{chosen_alert.get('detected_at_utc')}:{provider}:{model_name}"
+            )
             b1, b2 = st.columns([2, 2])
             with b1:
                 run_triage = st.button("Investigar alerta com SOC Copilot", type="primary")
@@ -974,8 +978,19 @@ with tab5:
                     send_soar = st.button("Aprovar e enviar para n8n AI-SOAR (Human-in-the-Loop)")
 
             if run_triage:
-                with st.spinner("Coletando evidências forenses no DuckDB e consultando LLM..."):
-                    evidence, report = copilot.triage_alert(chosen_alert)
+                try:
+                    with (
+                        st.spinner("Coletando evidências forenses no DuckDB e consultando LLM..."),
+                        SOCCopilot(silver_glob=silver_path, llm_config=llm_cfg) as copilot,
+                    ):
+                        evidence, report = copilot.triage_alert(chosen_alert)
+                    triage_cache[cache_key] = (evidence, report)
+                except Exception as exc:
+                    st.error(f"Não foi possível concluir a triagem com o provedor LLM: {exc}")
+
+            cached = triage_cache.get(cache_key)
+            if cached:
+                evidence, report = cached
                 st.markdown(report)
                 with st.expander("Evidências forenses sanitizadas (enviadas ao LLM)"):
                     st.json(evidence)
@@ -995,11 +1010,13 @@ with tab5:
     elif mode == "IP Específico":
         target_ip = st.text_input("Digite o IP para investigação forense:", placeholder="198.51.100.77")
         if st.button("Investigar IP", type="primary") and target_ip.strip():
-            ev = copilot.investigate_ip(target_ip.strip())
+            with SOCCopilot(silver_glob=silver_path, llm_config=llm_cfg) as copilot:
+                ev = copilot.investigate_ip(target_ip.strip())
             st.json(ev)
 
     else:
         target_uid = st.text_input("Digite o user_id:", placeholder="usr-financeiro-02")
         if st.button("Investigar usuário", type="primary") and target_uid.strip():
-            ev = copilot.investigate_user(target_uid.strip())
+            with SOCCopilot(silver_glob=silver_path, llm_config=llm_cfg) as copilot:
+                ev = copilot.investigate_user(target_uid.strip())
             st.json(ev)

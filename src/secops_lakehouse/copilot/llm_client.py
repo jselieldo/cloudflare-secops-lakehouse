@@ -7,9 +7,12 @@ a deterministic offline SecOps triage summary when `provider == "offline"` or no
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass
 
 import requests
+
+TRANSIENT_HTTP_STATUSES = {429, 500, 502, 503, 504}
 
 PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     "deepseek": {
@@ -29,7 +32,7 @@ PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     },
     "claude": {
         "base_url": "https://api.anthropic.com/v1/messages",
-        "model": "claude-3-5-haiku-latest",
+        "model": "claude-haiku-4-5-20251001",
         "protocol": "anthropic",
     },
     "openrouter": {
@@ -53,7 +56,9 @@ class LLMConfig:
     base_url: str = ""
     temperature: float = 0.1
     max_tokens: int = 1500
-    timeout: int = 30
+    timeout: int = 60
+    max_retries: int = 2
+    retry_backoff_seconds: float = 2.0
 
     @classmethod
     def from_env(cls) -> LLMConfig:
@@ -131,15 +136,54 @@ class MultiLLMClient:
             )
 
         url, headers, payload = build_provider_request(self.config, system_prompt, user_prompt)
-        resp = requests.post(url, headers=headers, json=payload, timeout=self.config.timeout)
-        resp.raise_for_status()
-        data = resp.json()
+        attempts = max(1, self.config.max_retries + 1)
+        last_exc: Exception | None = None
+        data: dict = {}
+
+        for attempt in range(attempts):
+            try:
+                resp = requests.post(url, headers=headers, json=payload, timeout=self.config.timeout)
+                if resp.status_code in TRANSIENT_HTTP_STATUSES and attempt < attempts - 1:
+                    retry_after = resp.headers.get("Retry-After", "")
+                    try:
+                        delay = min(float(retry_after), 10.0) if retry_after else self.config.retry_backoff_seconds * (2**attempt)
+                    except ValueError:
+                        delay = self.config.retry_backoff_seconds * (2**attempt)
+                    time.sleep(delay)
+                    continue
+                if resp.status_code == 429:
+                    raise RuntimeError(
+                        f"Provedor LLM '{provider}' ({self.config.model}) atingiu limite de taxa (HTTP 429). "
+                        "Aguarde alguns segundos ou troque para outro modelo/provedor."
+                    )
+                resp.raise_for_status()
+                data = resp.json()
+                break
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                last_exc = exc
+                if attempt < attempts - 1:
+                    time.sleep(self.config.retry_backoff_seconds * (2**attempt))
+                    continue
+                raise RuntimeError(
+                    f"Tempo esgotado ou falha de conexão com '{provider}' ({self.config.model}) após {attempts} tentativas."
+                ) from exc
+        else:
+            raise RuntimeError(f"Falha ao consultar provedor LLM '{provider}': {last_exc}")
 
         if PROVIDER_DEFAULTS[provider]["protocol"] == "anthropic":
             blocks = data.get("content") or []
-            return "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+            text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+        else:
+            choices = data.get("choices") or []
+            if not choices:
+                text = ""
+            else:
+                text = str(choices[0].get("message", {}).get("content") or "").strip()
 
-        choices = data.get("choices") or []
-        if not choices:
-            return ""
-        return str(choices[0].get("message", {}).get("content", "")).strip()
+        if not text:
+            return (
+                f"**[Resposta vazia do provedor '{provider}']** O modelo `{self.config.model}` não retornou texto "
+                "(comum em modelos *reasoning* que esgotam `max_tokens` no raciocínio interno). "
+                "Tente aumentar `max_tokens` ou selecionar um modelo não-reasoning."
+            )
+        return text
