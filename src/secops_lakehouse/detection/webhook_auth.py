@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import time
 from typing import Any
 
@@ -12,7 +13,7 @@ import requests
 
 WEBHOOK_MAX_SKEW_SECONDS = 300
 # Cloudflare Browser Integrity Check blocks stock library UAs such as Python-urllib/*.
-SECOPS_WEBHOOK_USER_AGENT = "Autocon-SecOps-Alert/1.0"
+SECOPS_WEBHOOK_USER_AGENT = os.getenv("SECOPS_WEBHOOK_USER_AGENT", "SecOps-Lakehouse-Alert/1.0").strip() or "SecOps-Lakehouse-Alert/1.0"
 
 
 def serialize_webhook_payload(payload: dict[str, Any]) -> bytes:
@@ -69,8 +70,8 @@ def post_signed_webhook(
 ) -> requests.Response:
     """Serialize `payload`, sign raw bytes with HMAC-SHA256 + timestamp, and POST to `url`.
 
-    Sends `User-Agent: Autocon-SecOps-Alert/1.0` so Cloudflare Browser Integrity Check
-    does not treat the call as a stock Python HTTP client.
+    Sends a non-stock `User-Agent` (configurable via `SECOPS_WEBHOOK_USER_AGENT`) so Cloudflare Browser
+    Integrity Check does not treat the call as a stock Python HTTP client.
     """
     if not url:
         raise ValueError("Webhook URL must not be empty")

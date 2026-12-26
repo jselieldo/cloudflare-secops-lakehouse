@@ -6,15 +6,6 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 PROTECTED_PREFIXES = ("_state/", "user_baseline/", "cache/", "cases/")
-DATE_PREFIXES = (
-    "alerts/dt=",
-    "quality_reports/dt=",
-    "user_ip_daily/dt=",
-    "suspicious_allowed_ips/dt=",
-    "http_enriched/dt=",
-    "loki_crm/dt=",
-    "cloudflare_http/",
-)
 
 
 def _extract_dt(key: str) -> str | None:

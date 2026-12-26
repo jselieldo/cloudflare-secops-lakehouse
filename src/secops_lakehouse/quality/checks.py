@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -23,6 +24,44 @@ REQUIRED_LOGPUSH_FIELDS = {
 }
 
 QUALITY_REPORT_PREFIX = "quality_reports"
+DEFAULT_LOKI_EXCLUDED_PATH_PREFIXES = ("/api/auth/", "/api/webhooks/", "/api/health", "/healthz")
+DEFAULT_LOKI_ELIGIBLE_STATUSES = (200, 201, 204)
+
+
+def compute_loki_join_metrics(
+    df_silver: pd.DataFrame,
+    eligible_hosts: Iterable[str] | None = None,
+) -> tuple[float, float, int, str]:
+    """Return `(effective_rate, global_rate, eligible_count, scope_label)` for Loki RayID correlation.
+
+    When `eligible_hosts` is provided (and present in `ClientRequestHost`), only authenticated-style
+    `/api/*` `2xx` requests on those hosts (excluding `/api/auth/`, `/api/webhooks/`, `/healthz`) count
+    in the denominator so 24x7 machine-to-machine subdomains (e.g. Grafana Cloud querying Loki or n8n
+    webhooks) never distort holiday/weekend join-rate drift checks.
+    """
+    if df_silver is None or df_silver.empty or "user_id" not in df_silver.columns:
+        return (0.0, 0.0, 0, "global")
+
+    global_rate = float(df_silver["user_id"].notna().mean())
+    hosts = [str(h).strip().lower() for h in (eligible_hosts or []) if str(h).strip()]
+    if not hosts or "ClientRequestHost" not in df_silver.columns:
+        return (global_rate, global_rate, len(df_silver), "global")
+
+    host_series = df_silver["ClientRequestHost"].fillna("").astype(str).str.strip().str.lower()
+    mask = host_series.isin(hosts)
+    if "ClientRequestURI" in df_silver.columns:
+        uri_series = df_silver["ClientRequestURI"].fillna("").astype(str).map(lambda u: u.split("?", 1)[0])
+        mask = mask & uri_series.str.startswith("/api/") & (~uri_series.str.startswith(DEFAULT_LOKI_EXCLUDED_PATH_PREFIXES))
+    if "EdgeResponseStatus" in df_silver.columns:
+        status_series = pd.to_numeric(df_silver["EdgeResponseStatus"], errors="coerce")
+        mask = mask & status_series.isin(DEFAULT_LOKI_ELIGIBLE_STATUSES)
+
+    eligible_count = int(mask.sum())
+    if eligible_count == 0:
+        return (1.0, global_rate, 0, "eligible")
+
+    eligible_rate = float(df_silver.loc[mask, "user_id"].notna().mean())
+    return (eligible_rate, global_rate, eligible_count, "eligible")
 
 
 @dataclass
@@ -58,6 +97,7 @@ def run_quality_checks(
     min_loki_join_rate: float = 0.0,
     prior_join_rates: list[float] | None = None,
     join_drift_enforce: bool = False,
+    loki_eligible_hosts: Iterable[str] | None = None,
 ) -> QualityReport:
     """Validate schema integrity, RayID completeness, eyeball purity, Loki JOIN health, and Threat Intel freshness.
 
@@ -122,19 +162,32 @@ def run_quality_checks(
             "user_id" in df_silver.columns or not loki_available or loki_truncated
         )
         if check_loki:
-            join_rate = float(df_silver["user_id"].notna().mean()) if "user_id" in df_silver.columns else 0.0
+            join_rate, global_join_rate, eligible_count, join_scope = compute_loki_join_metrics(
+                df_silver, eligible_hosts=loki_eligible_hosts
+            )
+            scope_suffix = (
+                f" ({eligible_count} reqs /api/* elegíveis; global {global_join_rate:.2%})"
+                if join_scope == "eligible"
+                else ""
+            )
             if not loki_available:
                 loki_passed = False
                 loki_msg = "Loki indisponível durante extração (regras por user_id degradadas)"
             elif loki_truncated:
                 loki_passed = False
-                loki_msg = f"Extração Loki truncada/incompleta (taxa JOIN {join_rate:.2%})"
+                loki_msg = f"Extração Loki truncada/incompleta (taxa JOIN {join_rate:.2%}{scope_suffix})"
+            elif join_scope == "eligible" and eligible_count == 0:
+                loki_passed = True
+                loki_msg = f"Sem requisições /api/* elegíveis no período (global {global_join_rate:.2%})"
             else:
                 loki_passed = join_rate > min_loki_join_rate
                 loki_msg = (
-                    f"Taxa de correlação com user_id (Loki): {join_rate:.2%}"
+                    f"Taxa de correlação com user_id (Loki): {join_rate:.2%}{scope_suffix}"
                     if loki_passed
-                    else f"Taxa de correlação com user_id abaixo do mínimo ({join_rate:.2%} <= {min_loki_join_rate:.2%})"
+                    else (
+                        f"Taxa de correlação com user_id abaixo do mínimo "
+                        f"({join_rate:.2%} <= {min_loki_join_rate:.2%}){scope_suffix}"
+                    )
                 )
             checks.append(
                 CheckResult(
@@ -145,7 +198,7 @@ def run_quality_checks(
                 )
             )
             priors = [float(x) for x in (prior_join_rates or []) if x is not None]
-            if priors:
+            if priors and not (join_scope == "eligible" and eligible_count == 0):
                 ordered = sorted(priors)
                 mid = len(ordered) // 2
                 median_rate = ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2

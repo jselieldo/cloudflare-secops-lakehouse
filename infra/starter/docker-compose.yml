@@ -1,0 +1,81 @@
+# Cloudflare SecOps Lakehouse — Starter Stack (No Airflow, No n8n, No Loki required)
+# Total idle footprint: ~350-500 MB RAM on a single VPS.
+services:
+  s3:
+    image: versity/versitygw:v1.0.14
+    container_name: secops-s3
+    restart: unless-stopped
+    environment:
+      ROOT_ACCESS_KEY: ${MINIO_ACCESS_KEY_ID:?set MINIO_ACCESS_KEY_ID}
+      ROOT_SECRET_KEY: ${MINIO_SECRET_ACCESS_KEY:?set MINIO_SECRET_ACCESS_KEY}
+      VGW_PORT: ":9000"
+    command: ["posix", "/data"]
+    volumes:
+      - ./lakehouse-data:/data
+    mem_limit: 128m
+    networks:
+      - secops_starter_net
+
+  secops-worker:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    container_name: secops-worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      MINIO_ENDPOINT_URL: http://s3:9000
+      MINIO_SECURE: "false"
+      SECOPS_LOKI_ENABLED: ${SECOPS_LOKI_ENABLED:-false}
+    depends_on:
+      - s3
+    command:
+      - python
+      - -c
+      - |
+        import subprocess, time
+        from datetime import datetime, timezone
+        last_slot = last_daily = last_base = None
+        while True:
+            now = datetime.now(timezone.utc)
+            slot = (now.date(), now.hour, now.minute // 15)
+            if slot != last_slot:
+                subprocess.run(["secops-lakehouse", "detector"], check=False)
+                last_slot = slot
+            if (now.hour, now.minute) >= (1, 5) and last_daily != now.date():
+                subprocess.run(["secops-lakehouse", "daily"], check=False)
+                last_daily = now.date()
+            if (now.hour, now.minute) >= (2, 15) and last_base != now.date():
+                subprocess.run(["secops-lakehouse", "baseline"], check=False)
+                last_base = now.date()
+            time.sleep(20)
+    mem_limit: 512m
+    networks:
+      - secops_starter_net
+
+  secops-dashboard:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    container_name: secops-dashboard
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SECOPS_PROD_MODE: "true"
+      MINIO_ENDPOINT_URL: http://s3:9000
+      MINIO_SECURE: "false"
+      STREAMLIT_SERVER_ENABLE_XSRF_PROTECTION: "true"
+      STREAMLIT_SERVER_ENABLE_CORS: "false"
+    depends_on:
+      - s3
+    ports:
+      - "${DASHBOARD_BIND_IP:-127.0.0.1}:8501:8501"
+    mem_limit: 768m
+    networks:
+      - secops_starter_net
+
+networks:
+  secops_starter_net:
+    driver: bridge

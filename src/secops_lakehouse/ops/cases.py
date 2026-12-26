@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
-import json
-from datetime import datetime, timezone
+import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-CASES_PREFIX = "cases/"
+log = logging.getLogger(__name__)
+
 OPEN_CASES_KEY = "cases/open.json"
 EFFICACY_KEY = "_state/rule_efficacy.json"
 HITL_AUDIT_KEY = "_state/hitl_audit.json"
 PHASE3_OBSERVATION_KEY = "_state/phase3_observation.json"
 
 VALID_CASE_STATUSES = {"open", "ack", "false_positive", "needs_hitl", "closed"}
+FINALIZED_CASE_STATUSES = {"false_positive", "closed"}
+DEFAULT_RETAIN_CLOSED_DAYS = 30
+DEFAULT_MAX_CLOSED_CASES = 500
 
 
 def case_id_for_alert(alert: dict[str, Any]) -> str:
@@ -22,12 +26,50 @@ def case_id_for_alert(alert: dict[str, Any]) -> str:
     return f"{rule}:{entity}:{detected}"
 
 
-def upsert_open_cases(existing: list[dict[str, Any]], alerts: list[dict[str, Any]], now: datetime | None = None) -> list[dict[str, Any]]:
+def prune_cases(
+    cases: list[dict[str, Any]],
+    now: datetime | None = None,
+    retain_closed_days: int = DEFAULT_RETAIN_CLOSED_DAYS,
+    max_closed: int = DEFAULT_MAX_CLOSED_CASES,
+) -> list[dict[str, Any]]:
+    """Keep all active cases and prune finalized (`false_positive`/`closed`) ones older than `retain_closed_days`."""
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=retain_closed_days)
+    active: list[dict[str, Any]] = []
+    finalized: list[dict[str, Any]] = []
+    for case in cases:
+        status = str(case.get("status") or "open")
+        if status not in FINALIZED_CASE_STATUSES:
+            active.append(case)
+            continue
+        raw_ts = case.get("updated_at_utc") or case.get("detected_at_utc") or ""
+        try:
+            ts = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+        except ValueError:
+            log.warning("Pruning finalized case %s with unparseable timestamp: %r", case.get("case_id"), raw_ts)
+            continue
+        if ts >= cutoff:
+            finalized.append(case)
+
+    finalized.sort(key=lambda c: str(c.get("updated_at_utc") or c.get("detected_at_utc") or ""), reverse=True)
+    combined = active + finalized[:max(0, max_closed)]
+    return sorted(combined, key=lambda c: str(c.get("detected_at_utc") or ""), reverse=True)
+
+
+def upsert_open_cases(
+    existing: list[dict[str, Any]],
+    alerts: list[dict[str, Any]],
+    now: datetime | None = None,
+    retain_closed_days: int = DEFAULT_RETAIN_CLOSED_DAYS,
+    max_closed: int = DEFAULT_MAX_CLOSED_CASES,
+) -> list[dict[str, Any]]:
     now = now or datetime.now(timezone.utc)
     by_id = {str(c.get("case_id")): dict(c) for c in existing if c.get("case_id")}
     for alert in alerts:
         cid = case_id_for_alert(alert)
-        if cid in by_id and by_id[cid].get("status") in {"false_positive", "closed"}:
+        if cid in by_id and by_id[cid].get("status") in FINALIZED_CASE_STATUSES:
             continue
         current = by_id.get(cid, {})
         by_id[cid] = {
@@ -41,7 +83,7 @@ def upsert_open_cases(existing: list[dict[str, Any]], alerts: list[dict[str, Any
             "updated_at_utc": now.isoformat(),
             "human_approved": bool(alert.get("human_approved", False)),
         }
-    return sorted(by_id.values(), key=lambda c: str(c.get("detected_at_utc") or ""), reverse=True)
+    return prune_cases(list(by_id.values()), now=now, retain_closed_days=retain_closed_days, max_closed=max_closed)
 
 
 def apply_case_decision(
@@ -136,7 +178,3 @@ def phase3_observation_report(
         "enforcement_decisions_created": 0,
         "note": "CrowdSec permanece em observação. Challenge Cloudflare continua desligado e atrás de HITL.",
     }
-
-
-def dumps(data: Any) -> bytes:
-    return json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")

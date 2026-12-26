@@ -23,6 +23,7 @@ if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from secops_lakehouse.detection.detector_runner import run_detector_cycle  # noqa: E402
+from secops_lakehouse.ops.failure_alert import notify_task_failure  # noqa: E402
 
 R2_CONN_ID = os.getenv("SECOPS_R2_CONN_ID", "cloudflare_r2")
 MINIO_CONN_ID = os.getenv("SECOPS_MINIO_CONN_ID", "minio_lakehouse")
@@ -44,6 +45,22 @@ def _get_var(key: str, default: str = "") -> str:
         return default
 
 
+def _notify_failure(context: dict) -> None:
+    """Telegram alert when the detector task fails for good; throttled per dag:task (runs every 15 min)."""
+    minio = None
+    try:
+        minio = S3Hook(aws_conn_id=MINIO_CONN_ID).get_conn()
+    except Exception:
+        minio = None  # without state we still alert, just unthrottled
+    notify_task_failure(
+        context,
+        bot_token=_get_var("secops_telegram_bot_token"),
+        chat_id=_get_var("secops_telegram_chat_id"),
+        minio_client=minio,
+        bucket_gold=BUCKET_GOLD,
+    )
+
+
 @dag(
     dag_id="cloudflare_secops_phase2_detector",
     description="Fase 2B: Detector SecOps incremental (15 min) com heartbeat, HMAC SOAR e fallback Telegram",
@@ -51,6 +68,7 @@ def _get_var(key: str, default: str = "") -> str:
     start_date=datetime(2026, 12, 13, tzinfo=timezone.utc),
     catchup=False,
     max_active_runs=1,
+    default_args={"on_failure_callback": _notify_failure},
     tags=["secops", "phase2", "realtime", "alerts", "telegram"],
 )
 def cloudflare_secops_phase2_detector():

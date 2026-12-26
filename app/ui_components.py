@@ -8,7 +8,7 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from insights import Insight, fmt_int
+from insights import Insight
 from ui_theme import chart_config
 
 
@@ -106,7 +106,3 @@ def style_alerts(df: pd.DataFrame) -> pd.DataFrame:
 
 def empty_state(message: str) -> None:
     st.info(message)
-
-
-def metric_caption(total: int) -> str:
-    return f"{fmt_int(total)} eventos na janela"

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import html
-import json
 import re
 from datetime import datetime, timedelta, timezone
 from statistics import median
@@ -121,11 +120,3 @@ def format_health_telegram(title: str, details: dict[str, Any]) -> str:
     for key, value in details.items():
         lines.append(f"• <b>{html.escape(str(key))}:</b> <code>{html.escape(str(value))}</code>")
     return "\n".join(lines)
-
-
-def load_json_state(raw_or_default: dict[str, Any] | None) -> dict[str, Any]:
-    return dict(raw_or_default or {})
-
-
-def dumps_state(data: dict[str, Any]) -> bytes:
-    return json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")

@@ -31,7 +31,21 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import requests
 
+from secops_lakehouse.detection.cf_intel import lookup_cf_intel_cached
 from secops_lakehouse.detection.rules import Alert, evaluate_window, filter_dedup_alerts, format_telegram_message
+from secops_lakehouse.detection.state_store import (
+    CHECKPOINT_KEY,
+    DEDUP_KEY,
+    HEARTBEAT_KEY,
+    INTEL_CACHE_KEY,
+    _active_date_prefixes,
+    build_next_checkpoint_state,
+    list_r2_log_keys,
+    read_json_s3,
+    select_unprocessed_r2_keys,
+    write_json_s3,
+    write_pipeline_heartbeat,
+)
 from secops_lakehouse.detection.webhook_auth import post_signed_webhook
 from secops_lakehouse.ops.cases import (
     EFFICACY_KEY,
@@ -41,6 +55,7 @@ from secops_lakehouse.ops.cases import (
     summarize_rule_efficacy,
     upsert_open_cases,
 )
+from secops_lakehouse.ops.failure_alert import send_telegram_message
 from secops_lakehouse.ops.pipeline_health import (
     HEALTH_DEDUP_KEY,
     LOGPUSH_VOLUME_KEY,
@@ -60,10 +75,24 @@ from secops_lakehouse.pipelines.extract_loki_crm import (
 
 log = logging.getLogger(__name__)
 
-CHECKPOINT_KEY = "_state/detector_checkpoint.json"
-DEDUP_KEY = "_state/alert_dedup.json"
-HEARTBEAT_KEY = "_state/detector_heartbeat.json"
-INTEL_CACHE_KEY = "cache/ip_intel_cache.parquet"
+# Re-exported state store helpers kept for backward compatibility
+__all__ = [
+    "CHECKPOINT_KEY",
+    "DEDUP_KEY",
+    "HEARTBEAT_KEY",
+    "INTEL_CACHE_KEY",
+    "_active_date_prefixes",
+    "build_next_checkpoint_state",
+    "list_r2_log_keys",
+    "lookup_cf_intel_cached",
+    "read_json_s3",
+    "run_detector_cycle",
+    "select_unprocessed_r2_keys",
+    "send_telegram_html",
+    "should_notify_realtime",
+    "write_json_s3",
+    "write_pipeline_heartbeat",
+]
 
 DETECTOR_EVENT_COLUMNS = (
     "EdgeStartTimestamp",
@@ -90,99 +119,33 @@ LOKI_PROBE_TIMEOUT_SECONDS = 15
 LOKI_PROBE_SLOW_SECONDS = 15.0
 
 
+def should_notify_realtime(alert_obj: Alert, notify_observation_rules: bool = False) -> bool:
+    """Decide whether a persisted alert should trigger immediate SOAR / Telegram push.
+
+    - `NEW_ASN_FOR_USER` and `NEW_DEVICE_FOR_USER` stay observation-only unless `SECOPS_NEW_RULES_NOTIFY` is true.
+    - `NEW_REGION_FOR_USER` always persists in Lakehouse Gold & Dashboard cases, but only sends immediate
+      Telegram/SOAR push when a *new country* (`new_countries` non-empty) is observed (or when
+      `SECOPS_NEW_RULES_NOTIFY` is explicitly enabled), preventing 4G/5G mobile PGW state-border alert fatigue.
+    - `CONCURRENT_SESSION_USER` always persists in Lakehouse Gold & Dashboard cases, but only sends immediate
+      Telegram/SOAR push when concurrent devices span *distinct states/countries* (`len(regions) >= 2`) or
+      *3+ distinct networks* (`len(networks) >= 3`), preventing local PC-Wi-Fi + Smartphone-4G sales fatigue.
+    """
+    if alert_obj.rule in OBSERVATION_RULES:
+        return notify_observation_rules
+    if alert_obj.rule == "NEW_REGION_FOR_USER":
+        new_countries = (alert_obj.details or {}).get("new_countries") or []
+        return bool(new_countries) or notify_observation_rules
+    if alert_obj.rule == "CONCURRENT_SESSION_USER":
+        details = alert_obj.details or {}
+        regions = details.get("regions") or []
+        networks = details.get("networks") or []
+        return len(regions) >= 2 or len(networks) >= 3 or notify_observation_rules
+    return True
+
+
 def _env_protected_ips() -> list[str]:
     raw = os.getenv("SECOPS_PROTECTED_IPS", "")
     return [part.strip() for part in raw.split(",") if part.strip()]
-
-
-def list_r2_log_keys(r2_client: Any, r2_bucket: str, now: datetime, lookback_days: int = 1) -> list[str]:
-    prefixes = _active_date_prefixes(now, lookback_days=lookback_days)
-    discovered: list[str] = []
-    paginator = r2_client.get_paginator("list_objects_v2")
-    for prefix in prefixes:
-        for page in paginator.paginate(Bucket=r2_bucket, Prefix=prefix):
-            for obj in page.get("Contents", []):
-                key = obj["Key"]
-                if key.endswith(".log.gz"):
-                    discovered.append(key)
-    return sorted(set(discovered))
-
-
-def read_json_s3(s3_client: Any, bucket: str, key: str, default: dict[str, Any]) -> dict[str, Any]:
-    try:
-        raw = s3_client.get_object(Bucket=bucket, Key=key)["Body"].read()
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else dict(default)
-    except Exception:
-        return dict(default)
-
-
-def write_json_s3(s3_client: Any, bucket: str, key: str, data: Any) -> None:
-    s3_client.put_object(
-        Bucket=bucket,
-        Key=key,
-        Body=json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8"),
-    )
-
-
-def _active_date_prefixes(now: datetime, lookback_days: int = 1) -> list[str]:
-    return [
-        (now - timedelta(days=offset)).strftime("%Y%m%d/")
-        for offset in range(lookback_days, -1, -1)
-    ]
-
-
-def select_unprocessed_r2_keys(
-    r2_client: Any,
-    r2_bucket: str,
-    now: datetime,
-    checkpoint_state: dict[str, Any],
-    lookback_days: int = 1,
-    max_keys_per_cycle: int = 500,
-) -> list[str]:
-    """List `.log.gz` keys across yesterday+today UTC prefixes and return unprocessed keys oldest-first."""
-    discovered = list_r2_log_keys(r2_client, r2_bucket, now, lookback_days=lookback_days)
-
-    if "processed_keys" in checkpoint_state and isinstance(checkpoint_state["processed_keys"], list):
-        processed_set = set(str(k) for k in checkpoint_state["processed_keys"])
-        pending = [k for k in discovered if k not in processed_set]
-    elif checkpoint_state.get("last_key"):
-        # One-time migration from legacy single-watermark checkpoint
-        legacy_last = str(checkpoint_state["last_key"])
-        pending = [k for k in discovered if k > legacy_last]
-    else:
-        pending = discovered
-
-    return pending[:max_keys_per_cycle]
-
-
-def build_next_checkpoint_state(
-    previous_state: dict[str, Any],
-    newly_processed_keys: list[str],
-    now: datetime,
-    retain_days: int = 2,
-) -> dict[str, Any]:
-    """Merge newly confirmed keys into `processed_keys` and prune keys older than `retain_days`."""
-    valid_prefixes = tuple(_active_date_prefixes(now, lookback_days=retain_days))
-    prior: set[str] = set()
-    if isinstance(previous_state.get("processed_keys"), list):
-        prior.update(str(k) for k in previous_state["processed_keys"])
-    prior.update(newly_processed_keys)
-    kept = sorted(k for k in prior if k.startswith(valid_prefixes))
-    return {
-        "processed_keys": kept,
-        "last_key": newly_processed_keys[-1] if newly_processed_keys else previous_state.get("last_key", ""),
-        "updated_at_utc": now.isoformat(),
-    }
-
-
-def write_pipeline_heartbeat(
-    minio_client: Any,
-    bucket_gold: str,
-    key: str,
-    payload: dict[str, Any],
-) -> None:
-    write_json_s3(minio_client, bucket_gold, key, payload)
 
 
 def _default_loki_fetcher(
@@ -205,48 +168,6 @@ def _default_loki_fetcher(
         check_ready=True,
     )
     return rows, not bool(meta.get("loki_available", False)), bool(meta.get("loki_truncated", False))
-
-
-def lookup_cf_intel_cached(
-    ip: str,
-    token: str,
-    account_id: str,
-    cache_df: pd.DataFrame,
-    now: datetime,
-    ttl_days: int = 30,
-) -> tuple[dict[str, Any] | None, pd.DataFrame]:
-    if not token or not account_id:
-        return None, cache_df
-
-    cutoff_iso = (now - timedelta(days=ttl_days)).isoformat()
-    if not cache_df.empty:
-        hit = cache_df[(cache_df["ip"] == ip) & (cache_df["cached_at_utc"] >= cutoff_iso)]
-        if not hit.empty:
-            return json.loads(hit.iloc[0]["payload_json"]), cache_df
-
-    try:
-        resp = requests.get(
-            f"https://api.cloudflare.com/client/v4/accounts/{account_id}/intel/ip",
-            params={"ipv4" if ":" not in ip else "ipv6": ip},
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=10,
-        )
-        if resp.status_code != 200:
-            return None, cache_df
-        result = resp.json().get("result") or []
-        summary: dict[str, Any] = {}
-        if result:
-            first = result[0]
-            summary = {
-                "asn": first.get("belongs_to_ref", {}).get("value"),
-                "org": first.get("belongs_to_ref", {}).get("description"),
-                "risk_types": [r.get("name") for r in first.get("risk_types", [])],
-            }
-        new_row = pd.DataFrame([{"ip": ip, "cached_at_utc": now.isoformat(), "payload_json": json.dumps(summary)}])
-        updated = pd.concat([cache_df[cache_df["ip"] != ip], new_row], ignore_index=True) if not cache_df.empty else new_row
-        return summary, updated
-    except Exception:
-        return None, cache_df
 
 
 _TELEGRAM_BOT_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
@@ -343,6 +264,33 @@ def _notify_health(
         write_json_s3(minio_client, bucket_gold, HEALTH_DEDUP_KEY, dedup)
 
 
+def _load_baseline_projected(minio_client: Any, bucket_gold: str) -> pd.DataFrame | None:
+    try:
+        base_raw = minio_client.get_object(Bucket=bucket_gold, Key="user_baseline/latest.parquet")["Body"].read()
+        wanted = [
+            "user_id",
+            "days_observed",
+            "known_regions",
+            "known_countries",
+            "known_asns",
+            "known_devices",
+            "total_requests",
+        ]
+        df_baseline = pd.read_parquet(io.BytesIO(base_raw))
+        present = [c for c in wanted if c in df_baseline.columns]
+        return df_baseline[present]
+    except Exception:
+        return None
+
+
+def _load_intel_cache(minio_client: Any, bucket_threat_intel: str) -> pd.DataFrame:
+    try:
+        cache_raw = minio_client.get_object(Bucket=bucket_threat_intel, Key=INTEL_CACHE_KEY)["Body"].read()
+        return pd.read_parquet(io.BytesIO(cache_raw))
+    except Exception:
+        return pd.DataFrame(columns=["ip", "cached_at_utc", "payload_json"])
+
+
 def _persist_cases(minio_client: Any, bucket_gold: str, alerts: list[dict[str, Any]], now: datetime) -> None:
     existing_raw = read_json_s3(minio_client, bucket_gold, OPEN_CASES_KEY, {"cases": []})
     existing = existing_raw.get("cases") if isinstance(existing_raw.get("cases"), list) else []
@@ -361,13 +309,7 @@ def send_telegram_html(bot_token: str, chat_id: str, html_text: str) -> bool:
         log.info("[DRY-RUN TELEGRAM]\n%s", html_text)
         return False
     try:
-        resp = requests.post(
-            f"https://api.telegram.org/bot{bot_token}/sendMessage",
-            data={"chat_id": chat_id, "text": html_text, "parse_mode": "HTML"},
-            timeout=10,
-        )
-        resp.raise_for_status()
-        return True
+        return send_telegram_message(bot_token, chat_id, html_text)
     except Exception as exc:
         log.warning("Telegram delivery failed: %s", _sanitize_error(str(exc)))
         return False
@@ -395,6 +337,7 @@ def run_detector_cycle(
     min_baseline_days: int = 3,
     max_keys_per_cycle: int = 500,
     protected_ips: list[str] | None = None,
+    bucket_silver: str | None = None,
 ) -> dict[str, Any]:
     """Execute one atomic 15-minute detection cycle.
 
@@ -601,7 +544,9 @@ def run_detector_cycle(
         df["user_id"] = df["ray_id_norm"].map(lambda r: loki_map.get(r, (None, None))[0] if r else None)
         df["account_id"] = df["ray_id_norm"].map(lambda r: loki_map.get(r, (None, None))[1] if r else None)
 
-        # 3. Dual-stack Threat Intel enrichment via shared package helper
+        # 3. Dual-stack Threat Intel enrichment via shared package helper.
+        # Kept fail-fast intentionally (C1): if Threat Intel cannot be read, the checkpoint must NOT
+        # advance so R2 keys are re-evaluated once the feed recovers.
         ti_ip_df = pd.read_parquet(
             io.BytesIO(minio_client.get_object(Bucket=bucket_threat_intel, Key="latest/iocs_ip.parquet")["Body"].read())
         )
@@ -610,23 +555,17 @@ def run_detector_cycle(
         )
         df = enrich_dataframe_with_threat_intel(df, df_ti_cidr=ti_cidr_df, df_ti_ip=ti_ip_df)
 
+        # 3b. Optional single-pass Silver micro-batch persistence (Fase 4)
+        silver_microbatch_key = ""
+        if bucket_silver and not df.empty:
+            silver_microbatch_key = f"http_enriched/dt={today_str}/staging/part-{cycle_now.strftime('%H%M%S%f')}.parquet"
+            silver_buf = io.BytesIO()
+            pq.write_table(pa.Table.from_pandas(df, preserve_index=False), silver_buf, compression="zstd")
+            silver_buf.seek(0)
+            minio_client.put_object(Bucket=bucket_silver, Key=silver_microbatch_key, Body=silver_buf.getvalue())
+
         # 4. Load user_baseline (projecting only required columns)
-        try:
-            base_raw = minio_client.get_object(Bucket=bucket_gold, Key="user_baseline/latest.parquet")["Body"].read()
-            wanted = [
-                "user_id",
-                "days_observed",
-                "known_regions",
-                "known_countries",
-                "known_asns",
-                "known_devices",
-                "total_requests",
-            ]
-            df_baseline = pd.read_parquet(io.BytesIO(base_raw))
-            present = [c for c in wanted if c in df_baseline.columns]
-            df_baseline = df_baseline[present]
-        except Exception:
-            df_baseline = None
+        df_baseline = _load_baseline_projected(minio_client, bucket_gold)
 
         # 5. Evaluate calibrated Phase-2 detection rules from package
         raw_alerts: list[Alert] = evaluate_window(
@@ -646,11 +585,7 @@ def run_detector_cycle(
             cooldown_seconds=alert_cooldown_seconds,
         )
 
-        try:
-            cache_raw = minio_client.get_object(Bucket=bucket_threat_intel, Key=INTEL_CACHE_KEY)["Body"].read()
-            cache_df = pd.read_parquet(io.BytesIO(cache_raw))
-        except Exception:
-            cache_df = pd.DataFrame(columns=["ip", "cached_at_utc", "payload_json"])
+        cache_df = _load_intel_cache(minio_client, bucket_threat_intel)
         cache_dirty = False
 
         sent = 0
@@ -678,7 +613,7 @@ def run_detector_cycle(
             alert_dict["intel_info"] = intel_info
             persisted_alerts.append(alert_dict)
 
-            if alert_obj.rule in OBSERVATION_RULES and not notify_new_rules:
+            if not should_notify_realtime(alert_obj, notify_observation_rules=notify_new_rules):
                 continue
 
             delivered_via_soar = False
@@ -772,6 +707,7 @@ def run_detector_cycle(
             "events": len(df),
             "alerts_triggered": len(raw_alerts),
             "alerts_sent": sent,
+            "silver_microbatch_key": silver_microbatch_key,
             "degraded": degraded,
             "degraded_reasons": sorted(set(degraded_reasons)),
         }

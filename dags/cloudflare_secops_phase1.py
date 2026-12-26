@@ -24,6 +24,7 @@ _SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+from secops_lakehouse.ops.failure_alert import notify_task_failure, send_telegram_message  # noqa: E402
 from secops_lakehouse.ops.pipeline_health import format_health_telegram  # noqa: E402
 from secops_lakehouse.ops.retention import apply_retention  # noqa: E402
 from secops_lakehouse.pipelines.build_silver_gold import build_silver_and_gold_in_s3  # noqa: E402
@@ -62,19 +63,21 @@ def _get_var(key: str, default: str = "") -> str:
 def _send_phase1_health(title: str, details: dict) -> None:
     token = _get_var("secops_telegram_bot_token")
     chat = _get_var("secops_telegram_chat_id")
-    text = format_health_telegram(title, details)
     if not token or not chat:
         return
     try:
-        import requests
-
-        requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            data={"chat_id": chat, "text": text, "parse_mode": "HTML"},
-            timeout=10,
-        ).raise_for_status()
+        send_telegram_message(token, chat, format_health_telegram(title, details))
     except Exception:
         return
+
+
+def _notify_failure(context: dict) -> None:
+    """Telegram alert when a task fails for good (after retries). Never raises."""
+    notify_task_failure(
+        context,
+        bot_token=_get_var("secops_telegram_bot_token"),
+        chat_id=_get_var("secops_telegram_chat_id"),
+    )
 
 
 @dag(
@@ -84,6 +87,7 @@ def _send_phase1_health(title: str, details: dict) -> None:
     start_date=datetime(2026, 12, 13, tzinfo=timezone.utc),
     catchup=False,
     max_active_runs=1,
+    default_args={"on_failure_callback": _notify_failure},
     tags=["secops", "cloudflare", "r2", "minio", "threat-intel"],
 )
 def cloudflare_secops_phase1():

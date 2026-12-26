@@ -17,7 +17,6 @@ from typing import Any
 
 import boto3
 import duckdb
-import pandas as pd
 
 from secops_lakehouse.quality.checks import QUALITY_REPORT_PREFIX
 
@@ -211,11 +210,3 @@ def build_parquet_source_sql(paths: str | list[str]) -> str:
         raise ValueError("No Parquet paths provided")
     escaped = ", ".join("'" + p.replace("'", "''") + "'" for p in paths)
     return f"read_parquet([{escaped}], union_by_name=true)"
-
-
-def load_s3_dataframe(con: duckdb.DuckDBPyConnection, uris: list[str]) -> pd.DataFrame:
-    """Load a list of S3 Parquet URIs into a Pandas DataFrame via DuckDB."""
-    if not uris:
-        return pd.DataFrame()
-    src = build_parquet_source_sql(uris)
-    return con.execute(f"SELECT * FROM {src}").df()

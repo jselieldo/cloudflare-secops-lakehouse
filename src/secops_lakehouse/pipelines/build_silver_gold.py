@@ -32,7 +32,12 @@ import pyarrow.parquet as pq
 from secops_lakehouse.config import Settings, load_settings
 from secops_lakehouse.detection.cidr_index import CIDRIndex
 from secops_lakehouse.pipelines.extract_loki_crm import normalize_ray_id
-from secops_lakehouse.quality.checks import QUALITY_REPORT_PREFIX, REQUIRED_LOGPUSH_FIELDS, run_quality_checks
+from secops_lakehouse.quality.checks import (
+    QUALITY_REPORT_PREFIX,
+    REQUIRED_LOGPUSH_FIELDS,
+    compute_loki_join_metrics,
+    run_quality_checks,
+)
 
 log = logging.getLogger(__name__)
 DATE_RE = re.compile(r"^\d{8}$")
@@ -385,16 +390,32 @@ def build_silver_and_gold_in_s3(
     else:
         join_drift_enforce = len(prior_join_rates) >= 7
 
+    loki_enabled = os.getenv("SECOPS_LOKI_ENABLED", "true").strip().lower() not in {"0", "false", "no"}
+    raw_eligible_hosts = os.getenv("SECOPS_LOKI_ELIGIBLE_HOSTS", "").strip()
+    loki_eligible_hosts = (
+        [h.strip() for h in raw_eligible_hosts.split(",") if h.strip()] if raw_eligible_hosts else None
+    )
+
+    effective_join_rate, global_join_rate, _, join_scope = compute_loki_join_metrics(
+        df_compact, eligible_hosts=loki_eligible_hosts
+    )
+
     dq_report = run_quality_checks(
         df_compact,
         df_ti_cidr=df_ti_cidr,
         loki_available=loki_available,
         loki_truncated=loki_truncated,
-        require_loki_join=True,
+        require_loki_join=loki_enabled,
         prior_join_rates=prior_join_rates,
         join_drift_enforce=join_drift_enforce,
+        loki_eligible_hosts=loki_eligible_hosts,
     )
-    dq_payload = {"date": date_str, **dq_report.to_dict()}
+    dq_payload = {
+        "date": date_str,
+        "loki_join_scope": join_scope,
+        "loki_join_rate_global": round(global_join_rate, 4),
+        **dq_report.to_dict(),
+    }
     s3_client.put_object(
         Bucket=bucket_gold,
         Key=f"{QUALITY_REPORT_PREFIX}/dt={date_str}.json",
@@ -413,12 +434,103 @@ def build_silver_and_gold_in_s3(
         "threat_matches": int(df_compact["is_threat_intel_match"].sum()) if "is_threat_intel_match" in df_compact.columns else 0,
         "dq_passed": dq_report.passed,
         "failed_checks": [c.name for c in dq_report.checks if not c.passed],
-        "loki_join_rate": round(
-            float(df_compact["user_id"].notna().mean()) if "user_id" in df_compact.columns and len(df_compact) else 0.0,
-            4,
-        ),
+        "loki_join_rate": round(effective_join_rate, 4),
+        "loki_join_rate_global": round(global_join_rate, 4),
+        "loki_join_scope": join_scope,
         "loki_available": loki_available,
         "loki_truncated": loki_truncated,
+    }
+
+
+def compact_silver_staging_day(
+    s3_client: Any,
+    bucket_silver: str,
+    date_str: str,
+    delete_staging: bool = True,
+) -> dict[str, Any]:
+    """Compact 15-minute Silver micro-batches into one daily ZSTD `data.parquet` file.
+
+    Deletes `staging/*.parquet` objects ONLY after the compacted `data.parquet` upload succeeds.
+    """
+    date_str = validate_date_str(date_str)
+    staging_prefix = f"http_enriched/dt={date_str}/staging/"
+    staging_keys: list[str] = []
+    for page in s3_client.get_paginator("list_objects_v2").paginate(Bucket=bucket_silver, Prefix=staging_prefix):
+        for obj in page.get("Contents", []):
+            key = str(obj["Key"])
+            if key.endswith(".parquet"):
+                staging_keys.append(key)
+    staging_keys.sort()
+
+    if not staging_keys:
+        return {"date": date_str, "staging_files": 0, "rows": 0, "deleted_staging": 0}
+
+    target_key = f"http_enriched/dt={date_str}/data.parquet"
+    source_keys: list[str] = list(staging_keys)
+    # Preserve existing compacted data.parquet if re-compacting late staging arrivals
+    try:
+        s3_client.get_object(Bucket=bucket_silver, Key=target_key)
+        source_keys.insert(0, target_key)
+    except Exception:
+        pass
+
+    # Process newest-first when deduplicating so the latest observation per RayID wins in streaming RAM
+    seen_rays: set[str] = set()
+    kept_rows = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        out_path = Path(tmp) / "compacted.parquet"
+        writer: pq.ParquetWriter | None = None
+        target_schema: pa.Schema | None = None
+        try:
+            for key in reversed(source_keys):
+                raw = s3_client.get_object(Bucket=bucket_silver, Key=key)["Body"].read()
+                df_part = pq.read_table(io.BytesIO(raw)).to_pandas()
+                if df_part.empty:
+                    continue
+                if "EdgeStartTimestamp" in df_part.columns:
+                    df_part = df_part.sort_values("EdgeStartTimestamp", kind="mergesort", ascending=False)
+                if "RayID" in df_part.columns:
+                    ray_vals = df_part["RayID"].astype(str)
+                    keep_mask = []
+                    for rid in ray_vals.tolist():
+                        if rid in seen_rays:
+                            keep_mask.append(False)
+                        else:
+                            seen_rays.add(rid)
+                            keep_mask.append(True)
+                    df_part = df_part.loc[keep_mask]
+                if df_part.empty:
+                    continue
+                if "EdgeStartTimestamp" in df_part.columns:
+                    df_part = df_part.sort_values("EdgeStartTimestamp", kind="mergesort")
+                tbl = pa.Table.from_pandas(df_part, preserve_index=False)
+                if writer is None:
+                    target_schema = tbl.schema
+                    writer = pq.ParquetWriter(out_path, target_schema, compression="zstd")
+                else:
+                    assert target_schema is not None
+                    tbl = tbl.cast(target_schema, safe=False)
+                writer.write_table(tbl)
+                kept_rows += len(df_part)
+        finally:
+            if writer is not None:
+                writer.close()
+
+        if kept_rows > 0:
+            s3_client.put_object(Bucket=bucket_silver, Key=target_key, Body=out_path.read_bytes())
+
+    deleted = 0
+    if delete_staging:
+        for key in staging_keys:
+            s3_client.delete_object(Bucket=bucket_silver, Key=key)
+            deleted += 1
+
+    return {
+        "date": date_str,
+        "staging_files": len(staging_keys),
+        "rows": kept_rows,
+        "target_key": target_key,
+        "deleted_staging": deleted,
     }
 
 
